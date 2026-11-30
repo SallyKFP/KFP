@@ -16,6 +16,12 @@
     p { line-height: 1.5; }
     .panel { background: white; border: 1px solid #dfe5ee; border-radius: .6rem; margin-bottom: 1rem; padding: 1.25rem; }
     .row { align-items: center; border-top: 1px solid #eef1f6; display: flex; gap: 1rem; justify-content: space-between; padding: .75rem 0; }
+    .contact-entry { border-top: 1px solid #eef1f6; padding: .75rem 0; }
+    .contact-entry .row { border-top: 0; padding: 0 0 .75rem; }
+    .label-form { align-items: end; display: flex; gap: .75rem; }
+    .label-form label { flex: 1; font-size: .85rem; margin: 0; }
+    .label-form input { border: 1px solid #c8d0dd; border-radius: .4rem; display: block; font: inherit; margin-top: .25rem; padding: .5rem; width: 100%; }
+    @media (max-width: 560px) { .label-form { align-items: stretch; flex-direction: column; } }
     .muted { color: #61708a; font-size: .85rem; }
     .state { font-weight: 700; }
     .on { color: #12703a; }
@@ -37,12 +43,12 @@
     </section>
     <section class="panel" aria-labelledby="import-chats">
       <h2 id="import-chats">Import existing chats</h2>
-      <p class="muted">Paste one chat per line as <code>number, name</code> (a CSV works too). Numbers starting with + or 00 are used as written, 8-digit numbers are treated as Singapore (+65), and numbers starting with 0 as Indonesian (+62). Pick OFF to keep Sally silent for these chats before they next message.</p>
+      <p class="muted">Paste one chat per line as <code>number, Patient name (Parent Name)</code> (a CSV works too). This is the canonical display label, not a WhatsApp profile name. Numbers starting with + or 00 are used as written, 8-digit numbers are treated as Singapore (+65), and numbers starting with 0 as Indonesian (+62). Pick OFF to keep Sally silent for these chats before they next message.</p>
       <!-- DASHBOARD_IMPORT -->
     </section>
     <section class="panel" aria-labelledby="single-chats">
       <h2 id="single-chats">Individual chats</h2>
-      <p class="muted">Chats appear here after their first message. When a supported WhatsApp Business app message echo is received, Sally is switched off for that chat until staff turn her back on. Chats with Sally switched off are listed first.</p>
+      <p class="muted">Chats appear here after their first message. WhatsApp profile names are shown separately and are not canonical labels. Set the canonical label to <code>Patient name (Parent Name)</code>; after a booking is confirmed, Sally updates it from the names confirmed during booking. When a supported WhatsApp Business app message echo is received, Sally is switched off for that chat until staff turn her back on. Chats with Sally switched off are listed first.</p>
       <!-- DASHBOARD_CONTACTS -->
     </section>
   </main>

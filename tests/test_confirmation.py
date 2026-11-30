@@ -44,6 +44,8 @@ def test_booking_prompt_replaces_yes_instruction_and_retains_details():
     assert "Reply YES to confirm" not in response
     assert "Reply CONFIRM to confirm" in response
     assert "Other replies will not book it" in response
+    assert "appointment reminder" not in response
+    assert "reply YES only" not in response
     assert awaiting_booking_confirmation([{"role": "assistant", "content": response}])
 
 

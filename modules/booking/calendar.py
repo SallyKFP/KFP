@@ -10,6 +10,8 @@ import pytz
 from google.oauth2.service_account import Credentials
 from googleapiclient.discovery import build
 
+from core.contact_names import format_patient_parent_label
+
 logger = logging.getLogger(__name__)
 
 SCOPES = ["https://www.googleapis.com/auth/calendar"]
@@ -221,12 +223,8 @@ class CalendarClient:
             raise ValueError(f"Calendar event {event_id} has no patient name.")
 
         summary = event.get("summary", "")
-        confirmed_name = f"{patient_name} (CONFIRMED)"
-        if confirmed_name not in summary:
-            if patient_name in summary:
-                summary = summary.replace(patient_name, confirmed_name, 1)
-            else:
-                summary = f"{summary} - Patient: {confirmed_name}"
+        if "(CONFIRMED)" not in summary:
+            summary = f"{summary} (CONFIRMED)"
 
         private_properties = dict(
             event.get("extendedProperties", {}).get("private", {})
@@ -251,11 +249,13 @@ class CalendarClient:
         price: int, cancellation_policy: str, telegram_chat_id: int | None = None,
         child_name: str = "", parent_name: str = "",
         referral_name: str = "None", patient_age_group: str = "",
-        observations: str = "",
+        observations: str = "", booking_phone: str = "",
     ) -> str:
         _validate_appointment_shape(slot.start_time, duration_minutes)
         start_dt = self._tz.localize(datetime.combine(slot.date, slot.start_time))
         end_dt = start_dt + timedelta(minutes=duration_minutes)
+        child_name = " ".join(child_name.split())
+        parent_name = " ".join(parent_name.split())
 
         description = (
             f"Service: {service_name}\n"
@@ -263,6 +263,8 @@ class CalendarClient:
         )
         if user_phone:
             description += f"\nWhatsApp: {user_phone}"
+        if booking_phone:
+            description += f"\nBooking contact phone: {booking_phone}"
         if child_name:
             description += f"\nPatient: {child_name}"
         if parent_name:
@@ -277,7 +279,7 @@ class CalendarClient:
 
         event = {
             "summary": (
-                f"{service_name} - Patient: {child_name} | Parent: {parent_name}"
+                f"{service_name} - {format_patient_parent_label(child_name, parent_name)}"
                 if child_name and parent_name
                 else f"{service_name} - {child_name or user_name}"
             ),
@@ -335,6 +337,7 @@ class CalendarClient:
                     "start_datetime": start,
                     "summary": event.get("summary", ""),
                     "patient_name": self._event_patient_name(event),
+                    "booking_phone": self._event_field(event, "Booking contact phone"),
                     "date": date_str,
                     "time": start[11:16] if start else "",
                     "location": event.get("location", ""),
@@ -379,6 +382,7 @@ class CalendarClient:
                 "start_datetime": start,
                 "summary": event.get("summary", ""),
                 "patient_name": self._event_patient_name(event),
+                "booking_phone": self._event_field(event, "Booking contact phone"),
                 "date": date_str,
                 "time": start[11:16] if start else "",
                 "location": event.get("location", ""),
@@ -440,7 +444,7 @@ class CalendarClient:
 
                 local_start = datetime.fromisoformat(start_raw).astimezone(self._tz)
                 summary = event.get("summary", "")
-                service_name, _, _ = summary.partition(" - Patient:")
+                service_name, _, _ = summary.partition(" - ")
                 return {
                     "service": service_name or summary,
                     "date": (
@@ -461,6 +465,14 @@ class CalendarClient:
         for line in event.get("description", "").splitlines():
             label, separator, value = line.partition(":")
             if separator and label.strip().casefold() == "patient":
+                return value.strip()
+        return ""
+
+    @staticmethod
+    def _event_field(event: dict, field_name: str) -> str:
+        for line in event.get("description", "").splitlines():
+            label, separator, value = line.partition(":")
+            if separator and label.strip().casefold() == field_name.casefold():
                 return value.strip()
         return ""
 
@@ -503,8 +515,13 @@ class CalendarClient:
                         return True
 
                 summary = event.get("summary", "")
-                _, separator, parent = summary.rpartition(" - Patient: ")
-                patient_name_in_summary, parent_separator, _ = parent.partition(" | Parent:")
+                _, separator, label = summary.partition(" - ")
+                if label.startswith("Patient: "):
+                    patient_name_in_summary, parent_separator, _ = label[
+                        len("Patient: "):
+                    ].partition(" | Parent:")
+                else:
+                    patient_name_in_summary, parent_separator, _ = label.partition(" (")
                 if (
                     separator
                     and parent_separator

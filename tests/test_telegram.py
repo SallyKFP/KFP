@@ -228,7 +228,8 @@ def booking_details(**overrides):
     return {
         "service": "Initial evaluation", "date": "2026-11-23", "time": "10:00",
         "child_name": "Child Example", "child_dob": "2020-05-03",
-        "parent_name": "Parent Example", "referral_name": "None",
+        "parent_name": "Parent Example", "booking_phone": "+6591234567",
+        "referral_name": "None",
         "patient_resides_in_singapore": "yes", "location": "Main Office", **overrides,
     }
 
@@ -523,7 +524,7 @@ async def test_book_command_requires_confirm_before_creating_booking(monkeypatch
             "chat": {"id": 123, "type": "private"},
         "text": (
             "/book Consultation | 2026-11-06 | 10:00 | Child Example | "
-            "2020-05-03 | Parent Example | None | yes"
+            "2020-05-03 | Parent Example | +6591234567 | None | yes"
         ),
         }
     }
@@ -558,7 +559,7 @@ async def test_book_command_requires_confirm_before_creating_booking(monkeypatch
         123,
         [
             "Consultation", "2026-11-06", "10:00", "Child Example",
-            "2020-05-03", "Parent Example", "None", "yes", "Main Office",
+            "2020-05-03", "Parent Example", "+6591234567", "None", "yes", "Main Office",
         ],
     )
     assert reply.await_count == 2
@@ -588,7 +589,7 @@ async def test_other_command_preserves_staged_booking(monkeypatch):
 
     await send(
         "/book Consultation | 2026-11-06 | 10:00 | Child Example | "
-        "2020-05-03 | Parent Example | None | yes"
+        "2020-05-03 | Parent Example | +6591234567 | None | yes"
     )
     await send("/next-appointment")
     await send("CONFIRM")
@@ -959,6 +960,7 @@ async def test_booking_summary_yes_then_confirm_routes_to_booking_not_reminder(m
         '{"intent":"booking_draft","service":"Initial evaluation",'
         '"date":"2026-11-23","time":"10:00","child_name":"Child Example",'
         '"child_dob":"2020-05-03","parent_name":"Parent Example",'
+        '"booking_phone":"+6591234567",'
         '"referral_name":"None","patient_resides_in_singapore":"yes","location":"Main Office"}',
     ])
     monkeypatch.setattr("core.telegram.get_ai_response", answer)
@@ -1298,7 +1300,7 @@ async def test_telegram_book_command_rejects_non_exact_then_accepts_confirm(monk
 
     await send(
         "/book Consultation | 2026-11-06 | 10:00 | Child Example | "
-        "2020-05-03 | Parent Example | None | yes"
+        "2020-05-03 | Parent Example | +6591234567 | None | yes"
     )
     await send(reply_text)
     assert "reply CONFIRM only" in reply.await_args.args[3]
@@ -1508,7 +1510,8 @@ def test_telegram_booking_rejects_reserved_consultant_slot_before_calendar_check
             12345,
             [
                 "Initial evaluation", booking_date.isoformat(), "10:00",
-                "Child Example", "2020-05-03", "Parent Example", "None", "yes",
+                "Child Example", "2020-05-03", "Parent Example", "+6591234567",
+                "None", "yes",
             ],
             "Sarah",
         )
@@ -1641,7 +1644,7 @@ def test_create_telegram_booking_checks_availability_and_creates_event(monkeypat
         12345,
         [
             "Consultation", booking_date.isoformat(), "10:00", "Child Example",
-            "2020-05-03", "Parent Example", "None", "yes",
+            "2020-05-03", "Parent Example", "+6591234567", "None", "yes",
         ],
     )
 
@@ -1654,6 +1657,7 @@ def test_create_telegram_booking_checks_availability_and_creates_event(monkeypat
     assert calendar.create_event.call_args.kwargs["referral_name"] == "None"
     assert calendar.create_event.call_args.kwargs["patient_age_group"] == "Child (0-12)"
     assert calendar.create_event.call_args.kwargs["duration_minutes"] == 60
+    assert calendar.create_event.call_args.kwargs["booking_phone"] == "+6591234567"
     assert "location_address" not in calendar.create_event.call_args.kwargs
 
 
@@ -1690,7 +1694,7 @@ def test_telegram_booking_creates_event_in_selected_consultant_calendar(monkeypa
         12345,
         [
             "Consultation", booking_date.isoformat(), "10:00", "Child Example",
-            "2020-05-03", "Parent Example", "None", "yes",
+            "2020-05-03", "Parent Example", "+6591234567", "None", "yes",
         ],
         "Consultant Two",
     )
@@ -1713,7 +1717,7 @@ def test_create_telegram_booking_routes_nonresident_to_admin(monkeypatch):
             12345,
             [
                 "Consultation", "2026-11-06", "10:00", "Child Example",
-                "2020-05-03", "Parent Example", "None", "no",
+                "2020-05-03", "Parent Example", "+6591234567", "None", "no",
             ],
         )
 
@@ -1751,7 +1755,7 @@ def test_create_telegram_booking_rejects_unavailable_slot(monkeypatch):
             12345,
             [
                 "Consultation", booking_date.isoformat(), "10:00", "Child Example",
-                    "2020-05-03", "Parent Example", "None", "yes",
+                    "2020-05-03", "Parent Example", "+6591234567", "None", "yes",
             ],
         )
     calendar.create_event.assert_not_called()

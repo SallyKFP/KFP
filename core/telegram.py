@@ -24,7 +24,7 @@ from core.confirmation import (
     is_exact_reply,
     is_short_acknowledgement,
 )
-from core.dashboard_store import DashboardStore
+from core.dashboard_store import DashboardStore, normalize_phone
 from core.history import get_history
 from core.patient_dates import validate_patient_dob
 from core.pending_booking import (
@@ -64,7 +64,8 @@ BOOKING_CONFIRMATION_WORDS = re.compile(
 )
 BOOKING_USAGE = (
     "Use: /book Service | YYYY-MM-DD | HH:MM | Patient name | Patient DOB (YYYY-MM-DD) "
-    "| Parent name | Referring doctor or None | Patient resides in Singapore? yes/no "
+    "| Parent name | Booking contact phone (include country code) | Referring doctor or None "
+    "| Patient resides in Singapore? yes/no "
     "| Location (omit if one is configured) | Consultant (optional)."
 )
 APPOINTMENT_LOOKUP_USAGE = "Use: /next-appointment Patient name | Parent name."
@@ -418,7 +419,7 @@ def _create_telegram_booking(
 ) -> str:
     booking = config.get("booking", {})
     locations = booking.get("locations", [])
-    if len(fields) == 8 and len(locations) == 1:
+    if len(fields) == 9 and len(locations) == 1:
         (
             service_name,
             requested_date,
@@ -426,11 +427,12 @@ def _create_telegram_booking(
             child_name,
             child_dob,
             parent_name,
+            booking_phone,
             _referral_name,
             patient_resides_in_singapore,
         ) = fields
         location_name = locations[0]["name"]
-    elif len(fields) == 9:
+    elif len(fields) == 10:
         (
             service_name,
             requested_date,
@@ -438,6 +440,7 @@ def _create_telegram_booking(
             child_name,
             child_dob,
             parent_name,
+            booking_phone,
             _referral_name,
             patient_resides_in_singapore,
             location_name,
@@ -457,6 +460,19 @@ def _create_telegram_booking(
             "Routing Telegram booking to admin: booking intent reports patient residency outside Singapore"
         )
         raise ValueError("Our administrative team will assist you with this booking.")
+    normalized_booking_phone = normalize_phone(booking_phone)
+    if normalized_booking_phone is None:
+        if pending_modification:
+            normalized_booking_phone = normalize_phone(
+                str(pending_modification.get("booking_phone", ""))
+            )
+        if normalized_booking_phone is None and not pending_modification:
+            raise ValueError(
+                "Please provide a valid booking contact phone number, including its country code."
+            )
+    booking_phone = (
+        f"+{normalized_booking_phone}" if normalized_booking_phone is not None else ""
+    )
     dob = validate_patient_dob(child_dob.strip(), config.get("client", {}).get("timezone", "UTC"))
     service = _match_configured_item(booking.get("services", []), service_name, "service")
     location = _match_configured_item(locations, location_name, "location")
@@ -560,6 +576,7 @@ def _create_telegram_booking(
         referral_name=_referral_name.strip(),
         patient_age_group=age_group,
         observations=observations,
+        booking_phone=booking_phone,
     )
     modification_note = ""
     if pending_modification:
@@ -1109,28 +1126,22 @@ async def _handle_update(
             str(consultant.get("name", "")).strip().casefold()
             for consultant in consultants
         }
-        location_names = {
-            str(location.get("name", "")).strip().casefold()
-            for location in config.get("booking", {}).get("locations", [])
-        }
         consultant_name = None
         if len(consultants) > 1 and fields:
             candidate = fields[-1].casefold()
-            is_consultant_field = (
-                candidate in consultant_names
-                or len(fields) >= 10
-                or (len(location_names) == 1 and len(fields) == 9 and candidate not in location_names)
-            )
-            if is_consultant_field:
+            if candidate in consultant_names:
                 consultant_name = fields.pop().strip()
-        if len(fields) not in {8, 9} or not all(fields):
+        if len(fields) not in {9, 10} or not all(fields):
             history.add(str(user_id), "assistant", BOOKING_USAGE)
             await _reply_to_message(client, token, chat_id, BOOKING_USAGE)
             return
         names = [
             "service", "date", "time", "child_name", "child_dob",
-            "parent_name", "referral_name", "patient_resides_in_singapore", "location",
+            "parent_name", "booking_phone", "referral_name",
+            "patient_resides_in_singapore",
         ]
+        if len(fields) == 10:
+            names.append("location")
         details = dict(zip(names, fields))
         preserve_observations(details, previous)
         if modification:
@@ -1270,7 +1281,8 @@ async def _handle_update(
         details = pending.details
         fields = [
             details["service"], details["date"], details["time"], details["child_name"],
-            details["child_dob"], details["parent_name"], details["referral_name"],
+            details["child_dob"], details["parent_name"], details.get("booking_phone", ""),
+            details["referral_name"],
             details["patient_resides_in_singapore"], details["location"],
         ]
         booking_args = (
@@ -1435,6 +1447,15 @@ async def _handle_update(
                     _RESCHEDULING_MC_QUESTION,
                 )
                 return
+        if modification:
+            details["booking_phone"] = (
+                modification.get("booking_phone") or details.get("booking_phone")
+            )
+        elif not details.get("booking_phone"):
+            response = "Please provide a booking contact phone number, including its country code."
+            history.add(str(user_id), "assistant", response)
+            await _reply_to_message(client, token, chat_id, response)
+            return
         PENDING_BOOKINGS.clear(key)
         locations = config.get("booking", {}).get("locations", [])
         if not details.get("location") and len(locations) == 1:

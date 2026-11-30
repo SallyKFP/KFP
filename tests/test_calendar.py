@@ -38,7 +38,7 @@ def test_find_next_telegram_appointment_matches_chat_and_both_names():
     start = datetime.now(pytz.timezone("Asia/Singapore")) + timedelta(days=2)
     matching_event = {
         "id": "match",
-        "summary": "Initial evaluation - Patient: Child Example | Parent: Parent Example",
+        "summary": "Initial evaluation - Child Example (Parent Example)",
         "description": (
             "Patient: Child Example\n"
             "Parent/guardian: Parent Example\n"
@@ -87,11 +87,30 @@ def test_find_next_telegram_appointment_matches_chat_and_both_names():
     }
 
 
+def test_find_upcoming_telegram_events_include_booking_contact_phone():
+    client, service = make_client()
+    start = datetime.now(pytz.timezone("Asia/Singapore")) + timedelta(days=2)
+    service.events.return_value.list.return_value.execute.return_value = {
+        "items": [{
+            "id": "telegram-event",
+            "start": {"dateTime": start.isoformat()},
+            "description": (
+                "Telegram Chat ID: 12345\n"
+                "Booking contact phone: +6281234567890"
+            ),
+        }],
+    }
+
+    events = client.find_upcoming_events_by_telegram_chat_id(12345)
+
+    assert events[0]["booking_phone"] == "+6281234567890"
+
+
 def test_find_next_telegram_appointment_paginates():
     client, service = make_client()
     event = {
         "id": "match",
-        "summary": "Follow-up intervention - Patient: Child Example | Parent: Parent Example",
+        "summary": "Follow-up intervention - Child Example (Parent Example)",
         "description": (
             "Patient: Child Example\n"
             "Parent/guardian: Parent Example\n"
@@ -316,7 +335,7 @@ def test_mark_event_attendance_confirmed_updates_summary_and_preserves_propertie
     client._tz = pytz.timezone("Asia/Singapore")
     mock_service.events().get.return_value.execute.return_value = {
         "id": "appointment-1",
-        "summary": "Initial evaluation - Patient: Jane Example | Parent: Alex Example",
+        "summary": "Initial evaluation - Jane Example (Alex Example)",
         "description": "Patient: Jane Example",
         "start": {"dateTime": "2027-03-16T10:00:00+08:00"},
         "extendedProperties": {"private": {"whatsapp_reminder_sent_for": "2027-03-16"}},
@@ -328,10 +347,7 @@ def test_mark_event_attendance_confirmed_updates_summary_and_preserves_propertie
         calendarId="test@calendar",
         eventId="appointment-1",
         body={
-            "summary": (
-                "Initial evaluation - Patient: Jane Example (CONFIRMED) "
-                "| Parent: Alex Example"
-            ),
+            "summary": "Initial evaluation - Jane Example (Alex Example) (CONFIRMED)",
             "extendedProperties": {
                 "private": {
                     "whatsapp_reminder_sent_for": "2027-03-16",
@@ -359,15 +375,15 @@ def test_create_event(monkeypatch):
         referral_name="Dr. Example",
         patient_age_group="Child (0-12)",
         observations="Enjoys playing\nPatient: not a separate field",
+        booking_phone="+6281234567890",
     )
     assert event_id == "event123"
     call_args = mock_service.events().insert.call_args
     event_body = call_args[1]["body"]
-    assert "Dental Cleaning" in event_body["summary"]
-    assert "Jane Child" in event_body["summary"]
-    assert "Alex Parent" in event_body["summary"]
+    assert event_body["summary"] == "Dental Cleaning - Jane Child (Alex Parent)"
     assert "Price: SGD 150" in event_body["description"]
     assert "WhatsApp: 5491112345678" in event_body["description"]
+    assert "Booking contact phone: +6281234567890" in event_body["description"]
     assert "Patient age group: Child (0-12)" in event_body["description"]
     assert "Referring doctor: Dr. Example" in event_body["description"]
     assert "Telegram Chat ID: 12345" in event_body["description"]
@@ -383,12 +399,17 @@ def test_find_events_by_phone_looks_six_months_ahead_and_reads_every_page():
     start = "2027-02-01T10:00:00+08:00"
     page1 = {"items": [{"id": "a", "start": {"dateTime": start}, "description": "WhatsApp: 111"}],
              "nextPageToken": "next"}
-    page2 = {"items": [{"id": "b", "start": {"dateTime": start}, "description": "WhatsApp: 6591234567"}]}
+    page2 = {"items": [{
+        "id": "b",
+        "start": {"dateTime": start},
+        "description": "WhatsApp: 6591234567\nBooking contact phone: +6281234567890",
+    }]}
     service.events.return_value.list.return_value.execute.side_effect = [page1, page2]
 
     found = client.find_upcoming_events_by_phone("6591234567")
 
     assert [e["id"] for e in found] == ["b"]
+    assert found[0]["booking_phone"] == "+6281234567890"
     calls = service.events.return_value.list.call_args_list
     assert len(calls) == 2
     assert calls[0].kwargs["maxResults"] == 250

@@ -47,6 +47,24 @@ def test_snapshot_is_independent_of_original_details():
     assert "- Time: 10:00" in record.summary
 
 
+def test_booking_contact_phone_is_normalized_and_shown_in_summary():
+    store = PendingBookings(clock=lambda: 0.0)
+    record = store.put(
+        "whatsapp:one",
+        details(booking_phone="+62 812-3456-7890"),
+    )
+
+    assert record.details["booking_phone"] == "+6281234567890"
+    assert "- Booking contact phone: +6281234567890" in record.summary
+
+
+def test_invalid_booking_contact_phone_is_rejected():
+    store = PendingBookings(clock=lambda: 0.0)
+
+    with pytest.raises(ValueError, match="valid booking contact phone number"):
+        store.put("whatsapp:one", details(booking_phone="12"))
+
+
 def test_future_birth_date_is_not_staged(monkeypatch):
     from datetime import date
     monkeypatch.setattr("core.patient_dates.clinic_today", lambda timezone: date(2026, 11, 24))

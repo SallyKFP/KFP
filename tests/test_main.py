@@ -41,7 +41,7 @@ def booking_details(**overrides):
         "service": "Initial evaluation", "date": "2026-11-23", "time": "10:00",
         "child_name": "Jane", "child_dob": "2020-05-03", "parent_name": "Alex",
         "referral_name": "None", "patient_resides_in_singapore": "yes",
-        "location": "Main Office", **overrides,
+        "location": "Main Office", "booking_phone": "+6591234567", **overrides,
     }
 
 
@@ -55,7 +55,22 @@ def test_dashboard_shows_only_on_off_switches(dashboard_client, mocker, monkeypa
     store = mocker.MagicMock()
     store.get_global_enabled.return_value = True
     store.list_contacts.return_value = [
-        {"channel": "whatsapp", "contact_id": "15551234567", "contact_label": "Alex <b>", "bot_enabled": False},
+        {
+            "channel": "whatsapp",
+            "contact_id": "15551234567",
+            "contact_label": "Alex <b>",
+            "canonical_label": "",
+            "whatsapp_profile_name": "Alex Profile",
+            "bot_enabled": False,
+        },
+        {
+            "channel": "whatsapp",
+            "contact_id": "15557654321",
+            "contact_label": None,
+            "canonical_label": "Jane Tan (Alex Tan)",
+            "whatsapp_profile_name": "Meta Nickname",
+            "bot_enabled": True,
+        },
     ]
     monkeypatch.setattr("core.main._dashboard_store", store)
     test_client = dashboard_client
@@ -80,6 +95,11 @@ def test_dashboard_shows_only_on_off_switches(dashboard_client, mocker, monkeypa
     assert "Sally OFF" in resp.text
     assert "Turn off" in resp.text
     assert "Alex &lt;b&gt;" in resp.text
+    assert "Existing label not yet verified" in resp.text
+    assert "WhatsApp profile: Alex Profile" in resp.text
+    assert "Jane Tan (Alex Tan)" in resp.text
+    assert "WhatsApp profile: Meta Nickname" in resp.text
+    assert 'name="canonical_label"' in resp.text
     assert "Preview only" not in resp.text
 
     csrf = re.search(r'name="csrf_token" value="([^"]+)"', resp.text).group(1)
@@ -104,6 +124,48 @@ def test_dashboard_shows_only_on_off_switches(dashboard_client, mocker, monkeypa
         data={"csrf_token": "wrong", "scope": "global", "enabled": "true"},
     )
     assert bad.status_code == 403
+
+
+def test_dashboard_saves_canonical_whatsapp_label(dashboard_client, mocker, monkeypatch):
+    store = mocker.MagicMock()
+    store.get_global_enabled.return_value = True
+    store.get_new_contacts_enabled.return_value = True
+    store.list_contacts.return_value = []
+    store.set_canonical_contact_label.return_value = True
+    monkeypatch.setattr("core.main._dashboard_store", store)
+    _dashboard_login_as(dashboard_client, "staff", "test-dashboard-password")
+    dashboard = dashboard_client.get("/dashboard")
+
+    response = dashboard_client.post(
+        "/dashboard/contact-label",
+        data={
+            "csrf_token": _dashboard_csrf(dashboard),
+            "channel": "whatsapp",
+            "contact_id": "6591234567",
+            "canonical_label": "Jane Tan (Alex Tan)",
+        },
+        follow_redirects=False,
+    )
+
+    assert response.status_code == 303
+    store.set_canonical_contact_label.assert_called_once_with(
+        "whatsapp", "6591234567", "Jane Tan (Alex Tan)"
+    )
+
+
+@pytest.mark.asyncio
+async def test_confirmed_booking_saves_patient_parent_label(mocker, monkeypatch):
+    store = mocker.MagicMock()
+    store.set_canonical_contact_label.return_value = True
+    monkeypatch.setattr("core.main._dashboard_store", store)
+
+    from core.main import _save_confirmed_contact_label
+
+    await _save_confirmed_contact_label("6591234567", "Jane   Tan", "Alex Tan")
+
+    store.set_canonical_contact_label.assert_called_once_with(
+        "whatsapp", "6591234567", "Jane Tan (Alex Tan)"
+    )
 
 
 def test_dashboard_switch_requires_login(dashboard_client):
@@ -984,6 +1046,36 @@ async def test_whatsapp_booking_draft_validates_dob_against_clinic_date(
 
 
 @pytest.mark.asyncio
+async def test_whatsapp_new_booking_prompts_for_sender_or_alternate_contact(
+    mocker, isolated_pending_bookings,
+):
+    from core.history import InMemoryHistory
+    from core.main import _process_message
+
+    mocker.patch("core.main.HISTORY", InMemoryHistory())
+    mocker.patch("core.main.CONFIG", {
+        "modules": {"booking": True}, "client": {"timezone": "Asia/Singapore"}, "booking": {},
+    })
+    mocker.patch("core.main._get_pending_modification", return_value=None)
+    mocker.patch(
+        "core.main._handle_whatsapp_attendance_confirmation",
+        new_callable=mocker.AsyncMock,
+        return_value=False,
+    )
+    ai = mocker.patch("core.main.get_ai_response", return_value=json.dumps({
+        "intent": "booking_draft", **booking_details(booking_phone=""),
+    }))
+    send = mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
+
+    await _process_message("6591234567", "Here are my booking details")
+
+    assert isolated_pending_bookings.get("whatsapp:6591234567") is None
+    assert "WhatsApp number (+6591234567)" in send.await_args.args[1]
+    assert "another number" in send.await_args.args[1]
+    assert ai.call_args.kwargs["whatsapp_phone"] == "6591234567"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("approve", [True, False])
 async def test_whatsapp_initial_general_observation_requires_separate_approval(
     mocker, isolated_pending_bookings, approve,
@@ -1156,6 +1248,7 @@ async def test_whatsapp_new_draft_requires_confirmation_and_preserves_reschedule
     modification = {
         "id": "old",
         "patient_name": "Jane",
+        "booking_phone": "+6281234567890",
         "date": "2026-11-20",
         "time": "11:00",
         "start_datetime": (
@@ -1171,6 +1264,10 @@ async def test_whatsapp_new_draft_requires_confirmation_and_preserves_reschedule
     await _process_message("6591234567", "Could we change the time to 12:00?")
     booking.assert_not_awaited()
     assert "- Time: 12:00" in isolated_pending_bookings.get("whatsapp:6591234567").summary
+    assert (
+        isolated_pending_bookings.get("whatsapp:6591234567").details["booking_phone"]
+        == "+6281234567890"
+    )
     await _process_message("6591234567", "CONFIRM")
     assert booking.await_args.args[1]["time"] == "12:00"
     assert booking.await_args.kwargs["pending_modification"] == modification

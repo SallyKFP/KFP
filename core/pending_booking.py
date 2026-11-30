@@ -7,6 +7,7 @@ from datetime import date, time as dt_time
 from typing import Callable
 
 from core.confirmation import BOOKING_CONFIRMATION_INSTRUCTION, is_short_acknowledgement
+from core.dashboard_store import normalize_phone
 from core.patient_dates import validate_patient_dob
 
 BOOKING_FIELDS = (
@@ -203,6 +204,16 @@ def validate_details(details: dict, *, timezone: str = "UTC") -> dict[str, str]:
         if not isinstance(value, str) or not value.strip() or "\n" in value or "\r" in value:
             raise ValueError(f"Please provide a valid {label}.")
         result[key] = value.strip()
+    booking_phone = details.get("booking_phone")
+    if booking_phone is not None:
+        if not isinstance(booking_phone, str) or "\n" in booking_phone or "\r" in booking_phone:
+            raise ValueError("Please provide a valid booking contact phone number.")
+        normalized_phone = normalize_phone(booking_phone)
+        if normalized_phone is None:
+            raise ValueError(
+                "Please provide a valid booking contact phone number, including its country code."
+            )
+        result["booking_phone"] = f"+{normalized_phone}"
     consultant = details.get("consultant")
     if consultant is not None:
         if not isinstance(consultant, str) or "\n" in consultant or "\r" in consultant:
@@ -232,6 +243,8 @@ def validate_details(details: dict, *, timezone: str = "UTC") -> dict[str, str]:
 def format_summary(details: dict[str, str], proposed_observations: str | None = None) -> str:
     lines = ["Please check these booking details:"]
     lines.extend(f"- {label}: {details[key]}" for key, label in BOOKING_FIELDS)
+    if details.get("booking_phone"):
+        lines.append(f"- Booking contact phone: {details['booking_phone']}")
     if details.get("consultant"):
         lines.append(f"- Consultant: {details['consultant']}")
     else:

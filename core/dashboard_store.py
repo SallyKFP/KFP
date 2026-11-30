@@ -85,6 +85,12 @@ class DashboardStore:
                 "ALTER TABLE dashboard_contacts ADD COLUMN IF NOT EXISTS handover_reason TEXT"
             )
             conn.execute(
+                "ALTER TABLE dashboard_contacts ADD COLUMN IF NOT EXISTS canonical_label TEXT"
+            )
+            conn.execute(
+                "ALTER TABLE dashboard_contacts ADD COLUMN IF NOT EXISTS whatsapp_profile_name TEXT"
+            )
+            conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS dashboard_processed_echoes (
                     message_id TEXT PRIMARY KEY
@@ -102,16 +108,35 @@ class DashboardStore:
             row = conn.execute(
                 """
                 WITH upserted AS (
-                    INSERT INTO dashboard_contacts (channel, contact_id, contact_label, bot_enabled)
-                    VALUES (%s, %s, %s, COALESCE((SELECT new_contacts_enabled FROM dashboard_settings), TRUE))
+                    INSERT INTO dashboard_contacts (
+                        channel, contact_id, contact_label, whatsapp_profile_name, bot_enabled
+                    )
+                    VALUES (
+                        %s, %s,
+                        CASE WHEN %s = 'telegram' THEN %s ELSE NULL END,
+                        CASE WHEN %s = 'whatsapp' THEN %s ELSE NULL END,
+                        COALESCE((SELECT new_contacts_enabled FROM dashboard_settings), TRUE)
+                    )
                     ON CONFLICT (channel, contact_id) DO UPDATE
-                    SET contact_label = COALESCE(EXCLUDED.contact_label, dashboard_contacts.contact_label)
+                    SET contact_label = CASE
+                            WHEN EXCLUDED.channel = 'telegram'
+                            THEN COALESCE(EXCLUDED.contact_label, dashboard_contacts.contact_label)
+                            ELSE dashboard_contacts.contact_label
+                        END,
+                        whatsapp_profile_name = CASE
+                            WHEN EXCLUDED.channel = 'whatsapp'
+                            THEN COALESCE(
+                                EXCLUDED.whatsapp_profile_name,
+                                dashboard_contacts.whatsapp_profile_name
+                            )
+                            ELSE dashboard_contacts.whatsapp_profile_name
+                        END
                     RETURNING bot_enabled
                 )
                 SELECT upserted.bot_enabled AND settings.bot_enabled
                 FROM upserted, dashboard_settings settings
                 """,
-                (channel, contact_id, label),
+                (channel, contact_id, channel, label, channel, label),
             ).fetchone()
         return bool(row[0]) if row else True
 
@@ -157,21 +182,46 @@ class DashboardStore:
     def import_whatsapp_contacts(
         self, contacts: list[tuple[str, str | None]], enabled: bool
     ) -> tuple[int, int]:
-        """Add WhatsApp numbers with the given switch state; return (added, already_existing).
+        """Import canonical labels and switch states; return (added, already_existing).
 
-        Numbers already in the list keep their current switch.
+        Existing numbers keep their switch; a supplied label replaces their canonical label.
         """
         added = 0
         with psycopg.connect(self._database_url) as conn:
             for number, label in contacts:
                 number = _validate("whatsapp", number)
                 cursor = conn.execute(
-                    "INSERT INTO dashboard_contacts (channel, contact_id, contact_label, bot_enabled) "
+                    "INSERT INTO dashboard_contacts (channel, contact_id, canonical_label, bot_enabled) "
                     "VALUES ('whatsapp', %s, %s, %s) ON CONFLICT (channel, contact_id) DO NOTHING",
-                    (number, (label or "").strip() or None, bool(enabled)),
+                    (number, _clean_label(label), bool(enabled)),
                 )
-                added += cursor.rowcount
+                if cursor.rowcount:
+                    added += 1
+                else:
+                    cleaned_label = _clean_label(label)
+                    if cleaned_label:
+                        conn.execute(
+                            "UPDATE dashboard_contacts SET canonical_label = %s "
+                            "WHERE channel = 'whatsapp' AND contact_id = %s",
+                            (cleaned_label, number),
+                        )
         return added, len(contacts) - added
+
+    def set_canonical_contact_label(
+        self, channel: str, contact_id: str, label: str
+    ) -> bool:
+        contact_id = _validate(channel, contact_id)
+        cleaned_label = _clean_label(label)
+        if not cleaned_label:
+            raise ValueError("A canonical contact label is required.")
+        with psycopg.connect(self._database_url) as conn:
+            cursor = conn.execute(
+                "UPDATE dashboard_contacts SET canonical_label = %s, "
+                "updated_at = CURRENT_TIMESTAMP "
+                "WHERE channel = %s AND contact_id = %s",
+                (cleaned_label, channel, contact_id),
+            )
+            return cursor.rowcount > 0
 
     def set_contact_enabled(self, channel: str, contact_id: str, enabled: bool) -> bool:
         contact_id = _validate(channel, contact_id)
@@ -223,6 +273,14 @@ class DashboardStore:
     def list_contacts(self) -> list[dict]:
         with psycopg.connect(self._database_url, row_factory=dict_row) as conn:
             return conn.execute(
-                "SELECT channel, contact_id, contact_label, bot_enabled, handover_reason "
+                "SELECT channel, contact_id, contact_label, canonical_label, "
+                "whatsapp_profile_name, bot_enabled, handover_reason "
                 "FROM dashboard_contacts ORDER BY bot_enabled, updated_at DESC, contact_id"
             ).fetchall()
+
+
+def _clean_label(label: str | None) -> str | None:
+    cleaned = " ".join((label or "").split())
+    if len(cleaned) > 200:
+        raise ValueError("A canonical contact label cannot exceed 200 characters.")
+    return cleaned or None

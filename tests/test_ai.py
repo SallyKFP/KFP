@@ -76,6 +76,35 @@ def test_booking_prompt_asks_consultant_preference_and_allows_internal_allocatio
     assert "without disclosing the internal allocation split" in prompt
 
 
+def test_booking_prompt_offers_whatsapp_number_and_allows_alternate_contact():
+    prompt = build_system_prompt(
+        {
+            "client": {"name": "Test Clinic", "timezone": "Asia/Singapore"},
+            "modules": {"booking": True},
+            "booking": {"services": [], "locations": []},
+        },
+        "",
+        whatsapp_phone="6591234567",
+    )
+
+    assert "whether the parent confirms this WhatsApp number +6591234567" in prompt
+    assert "provide another number" in prompt
+    assert '"booking_phone": "<confirmed contact number>"' in prompt
+
+
+def test_booking_prompt_requests_country_coded_number_without_whatsapp_sender():
+    prompt = build_system_prompt(
+        {
+            "client": {"name": "Test Clinic", "timezone": "Asia/Singapore"},
+            "modules": {"booking": True},
+            "booking": {"services": [], "locations": []},
+        },
+        "",
+    )
+
+    assert "ask for a contact phone number including its country code" in prompt
+
+
 def test_build_system_prompt_encourages_natural_grounded_answers():
     prompt = build_system_prompt(
         {"client": {"name": "Kids Focus Physiotherapy"}, "modules": {}},
@@ -645,6 +674,48 @@ def test_weekend_appointment_asks_patient_type_before_routing(monkeypatch):
     )
 
 
+@pytest.mark.parametrize(
+    ("current_message", "history"),
+    [
+        ("I need an appointment on Sunday.", []),
+        (
+            "I need a Sunday appointment.",
+            [
+                {"role": "user", "content": "I need an appointment on Sunday."},
+                {
+                    "role": "assistant",
+                    "content": "Is your child a new patient, or have they visited Kids Focus Physiotherapy before?",
+                },
+            ],
+        ),
+    ],
+)
+def test_sunday_appointment_reports_closure_without_asking_patient_type(
+    monkeypatch, current_message, history
+):
+    from core.ai import load_knowledge
+
+    monkeypatch.setattr(
+        "core.ai.get_client",
+        lambda: pytest.fail("Sunday closure should be answered from the clinic FAQ"),
+    )
+
+    answer = get_ai_response(
+        current_message,
+        history,
+        {
+            "client": {"name": "Kids Focus Physiotherapy"},
+            "modules": {"booking": True},
+        },
+        load_knowledge(),
+    )
+
+    assert "We are closed on Sundays and public holidays." in answer
+    assert "Please share another preferred date and time" in answer
+    assert "new patient" not in answer
+    assert "administrative team" not in answer
+
+
 def test_asking_about_new_patients_does_not_assume_patient_type(monkeypatch):
     monkeypatch.setattr(
         "core.ai.get_client",
@@ -1013,7 +1084,7 @@ def test_initial_evaluation_cannot_be_skipped_and_appointment_details_are_reques
             "ANSWER: To schedule an appointment, please provide:\n"
             "- The patient's full name and date of birth\n"
             "- Your full name\n"
-            "- Your WhatsApp contact number\n"
+            "- Your contact phone number, including country code\n"
             "- The referring person's name, if any\n"
             "- Your preferred day and time\n"
         ),
@@ -1141,13 +1212,17 @@ def test_knowledge_has_concise_consultant_faq():
     assert "ANSWER: Our consultants are Sarah Wong, Diana Ng, and Serena Kwa." in knowledge
 
 
-def test_knowledge_includes_verified_elevator_access():
+def test_knowledge_includes_verified_clinic_facilities_and_access():
     from core.ai import load_knowledge
 
     knowledge = load_knowledge()
 
     assert "FAQ ID: clinic_elevator_access" in knowledge
-    assert "Building management has confirmed that there is elevator access to the clinic." in knowledge
+    assert "There is step-free access to the clinic via a lift." in knowledge
+    assert "FAQ ID: clinic_parking" in knowledge
+    assert "Parking is available at the clinic's location." in knowledge
+    assert "FAQ ID: clinic_air_conditioning" in knowledge
+    assert "The clinic is fully air-conditioned." in knowledge
 
 
 def test_knowledge_includes_clinical_and_saturday_response_examples():

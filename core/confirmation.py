@@ -2,8 +2,7 @@ import re
 
 BOOKING_CONFIRMATION_INSTRUCTION = (
     "To book this appointment, reply CONFIRM only, without punctuation or other words. "
-    "Other replies will not book it. "
-    "For an appointment reminder, reply YES only to confirm attendance."
+    "Other replies will not book it."
 )
 REMINDER_CONFIRMATION_INSTRUCTION = (
     "To confirm attendance, reply YES only, without punctuation or other words. "

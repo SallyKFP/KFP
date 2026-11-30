@@ -97,6 +97,7 @@ _REPORT_FOLLOW_UP_WORDS = re.compile(
     re.IGNORECASE,
 )
 _WEEKEND_WORDS = re.compile(r"\b(weekends?|saturdays?|sundays?)\b", re.IGNORECASE)
+_SUNDAY_WORDS = re.compile(r"\bsundays?\b", re.IGNORECASE)
 _WEEKEND_APPOINTMENT_WORDS = re.compile(
     r"\b(appointment|book|booking|schedule|slot|follow[\s-]?up|come|visit|request)\b",
     re.IGNORECASE,
@@ -287,6 +288,21 @@ def _weekend_appointment_answer(
             for message in history[-6:]
         )
     )
+    is_sunday_appointment_request = _SUNDAY_WORDS.search(user_message) and (
+        is_weekend_request or awaiting_patient_type
+    )
+    if is_sunday_appointment_request:
+        opening_hours_answer = _get_faq_answer(knowledge, "clinic_opening_hours")
+        if opening_hours_answer:
+            return (
+                f"{opening_hours_answer}\n\n"
+                "Please share another preferred date and time, and I'll help with "
+                "your appointment request."
+            )
+        return (
+            "Please contact the administrative team to confirm Sunday appointment "
+            "availability."
+        )
     if not (is_weekend_request or awaiting_patient_type):
         return None
 
@@ -745,7 +761,7 @@ def _multi_part_clinic_answer(
 
     weekend_answer = _weekend_appointment_answer(user_message, history, knowledge)
     if weekend_answer:
-        if booking_enabled:
+        if booking_enabled and not _SUNDAY_WORDS.search(user_message):
             parts.append(
                 f"{weekend_answer}\n"
                 "Our administrative team will assist you with your request."
@@ -833,10 +849,21 @@ def build_system_prompt(
     *,
     is_first_response: bool = False,
     telegram_live_availability: bool = False,
+    whatsapp_phone: str | None = None,
 ) -> str:
     client_name = config["client"]["name"]
     modules = config.get("modules", {})
     booking_enabled = bool(modules.get("booking"))
+    booking_phone_instruction = (
+        f"For a new booking, ask whether the parent confirms this WhatsApp number "
+        f"+{whatsapp_phone.lstrip('+')} as the booking contact number, or would like "
+        "to provide another number. Do not use the WhatsApp number without explicit "
+        "confirmation. If another number is provided, use that number. If this number "
+        "was already explicitly confirmed in the conversation, retain it without asking again."
+        if whatsapp_phone
+        else "For a new booking, ask for a contact phone number including its country code. "
+        "If it was already provided in the conversation, retain it without asking again."
+    )
     timezone = config["client"].get("timezone", "UTC")
     local_now = datetime.now(pytz.timezone(timezone))
     local_time_context = (
@@ -895,7 +922,7 @@ def build_system_prompt(
         (
             "For appointment bookings, collect the service, preferred date and time, the patient's full name, and whether the patient resides in Singapore using the BOOKINGS workflow. Review the current message and conversation before asking questions. When the previous assistant message requested booking information, treat the user's next message as a response to that request: carry forward every detail they provide, do not repeat the intake checklist or ask for details already provided, and ask only for specific details still missing. If all required details are present, briefly summarize the proposed service, date/time, patient and parent names, residency, and referring doctor or no-referral status, then ask for explicit confirmation. Do not append an administrative appointment-request list to unrelated factual answers."
             if booking_enabled
-            else "For a new appointment request, ask for all required details together using this exact heading and point-form list: 'To schedule an appointment, please provide:' followed by '- The patient's full name and date of birth', '- Your full name', '- Whether the patient resides in Singapore', '- Your WhatsApp contact number', '- The referring person's name, if any', and '- Your preferred date and time'. When the previous assistant message already requested booking information, treat the user's next message as a response to that request, retain every detail they provide, and ask only for specific details still missing; never repeat the full checklist. Do not append this list to unrelated factual answers."
+            else "For a new appointment request, ask for all required details together using this exact heading and point-form list: 'To schedule an appointment, please provide:' followed by '- The patient's full name and date of birth', '- Your full name', '- Whether the patient resides in Singapore', '- Your contact phone number, including country code', '- The referring person's name, if any', and '- Your preferred date and time'. When the previous assistant message already requested booking information, treat the user's next message as a response to that request, retain every detail they provide, and ask only for specific details still missing; never repeat the full checklist. Do not append this list to unrelated factual answers."
         ),
         "Answer practical, non-clinical logistics questions (including directions, building access, elevators, parking, and what to bring) from verified facts in the knowledge base. For driving directions, use the 'Getting here by private transport' information when present; do not say directions are unavailable if they are documented. These are not clinical advice. Do not infer accessibility features from the building type or address; if the specific fact is not documented, say it is not confirmed and offer to ask the administrative team.",
         "When asked whether the clinic is open or an appointment can happen now, compare the current local date and time above with the opening-hours FAQ. Clearly distinguish regular opening hours from appointment availability: the clinic is strictly by appointment, and never claim that a slot is available or an appointment is confirmed unless the system explicitly confirms it. If public-holiday status or a live appointment slot cannot be checked, say so rather than guessing. Do not answer 'NULL'.",
@@ -1005,7 +1032,9 @@ def build_system_prompt(
             f"Configured clinic appointment weekdays: {booking_days_text}.",
             "These are operating weekdays, not confirmed availability and not a date-range limit. Check requested future dates against the live calendar.",
             "When the user wants to book an appointment, you need:",
-            "Collect every required item before booking: (1) service from the configured list, (2) requested date and time, (3) patient's full name, (4) patient's date of birth, (5) parent's full name, and (6) referring doctor's name or explicit confirmation that there is no referral.",
+            "Collect every required item before booking: (1) service from the configured list, (2) requested date and time, (3) patient's full name, (4) patient's date of birth, (5) parent's full name, (6) booking contact phone number, and (7) referring doctor's name or explicit confirmation that there is no referral.",
+            booking_phone_instruction,
+            "For a rescheduling request, reuse the existing booking contact number when available; do not ask for it again unless the patient wants to change it.",
             *(
                 [
                     f"The configured consultants are: {consultants_text}. Ask the patient whether they prefer either consultant or have no preference before checking availability or booking; do not assume that silence means no preference. If they express a preference, use that exact consultant and do not assign someone else. If they have no preference, omit the consultant from the intent and let the booking system assign an available consultant. If asked why a consultant was assigned, explain it was based on which consultant had greater availability for the requested appointment time, without disclosing the internal allocation split."
@@ -1047,7 +1076,8 @@ def build_system_prompt(
             '{"intent": "booking_draft", "service": "<EXACT service name from the list>", '
             '"date": "<YYYY-MM-DD>", "time": "<HH:MM>", "location": "<location name>", '
             '"child_name": "<patient full name>", "child_dob": "<YYYY-MM-DD>", '
-            '"parent_name": "<parent full name>", "referral_name": "<referring person name or None>", '
+            '"parent_name": "<parent full name>", "booking_phone": "<confirmed contact number>", '
+            '"referral_name": "<referring person name or None>", '
             '"patient_resides_in_singapore": "yes or no"'
             + consultant_json_field
             + "}",
@@ -1173,6 +1203,7 @@ def get_ai_response(
     knowledge: str,
     *,
     telegram_live_availability: bool = False,
+    whatsapp_phone: str | None = None,
 ) -> str:
     booking_enabled = bool(config.get("modules", {}).get("booking"))
     is_multi_part_query = _is_multi_part_query(user_message)
@@ -1221,7 +1252,7 @@ def get_ai_response(
 
     weekend_appointment_answer = _weekend_appointment_answer(user_message, history, knowledge)
     if weekend_appointment_answer and not is_multi_part_query:
-        if booking_enabled:
+        if booking_enabled and not _SUNDAY_WORDS.search(user_message):
             return (
                 f"{weekend_appointment_answer}\n\n"
                 "Our administrative team will assist you with your request."
@@ -1281,6 +1312,7 @@ def get_ai_response(
         knowledge,
         is_first_response=is_first_response,
         telegram_live_availability=telegram_live_availability,
+        whatsapp_phone=whatsapp_phone,
     )
     messages = history + [{"role": "user", "content": user_message}]
     resp = get_client().messages.create(

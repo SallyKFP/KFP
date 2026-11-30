@@ -18,6 +18,7 @@ from starlette.middleware.sessions import SessionMiddleware
 
 from config.loader import load_config
 from core.ai import extract_booking_intent, get_ai_response, load_knowledge
+from core.contact_names import format_patient_parent_label
 from core.handover import compose_handover_reply, handover_reason
 from core.dashboard_store import DashboardStore, normalize_phone
 from core.confirmation import (
@@ -413,6 +414,39 @@ async def _sally_should_reply(phone: str, contact_label: str | None = None) -> b
         return True
 
 
+async def _save_confirmed_contact_label(
+    phone: str,
+    patient_name: str,
+    parent_name: str,
+) -> None:
+    label = format_patient_parent_label(patient_name, parent_name)
+    if _dashboard_store is None:
+        logger.error(
+            "Appointment created for %s, but its canonical contact label was not saved: "
+            "dashboard storage is unavailable",
+            phone,
+        )
+        return
+    try:
+        saved = await asyncio.to_thread(
+            _dashboard_store.set_canonical_contact_label,
+            "whatsapp",
+            phone,
+            label,
+        )
+    except Exception:
+        logger.exception(
+            "Appointment created for %s, but saving its canonical contact label failed",
+            phone,
+        )
+        return
+    if not saved:
+        logger.error(
+            "Appointment created for %s, but no dashboard contact exists to save its canonical label",
+            phone,
+        )
+
+
 def _booking_intent_fallback(history: list[dict]) -> str:
     last_assistant_message = next(
         (
@@ -640,23 +674,9 @@ async def dashboard_preview(request: Request):
             "",
         )
         import_html = _import_form_html(csrf, request.session.pop("import_result", ""))
-        contacts_html = "".join(
-            _switch_row_html(
-                str(c["contact_label"] or c["contact_id"]),
-                f"{'WhatsApp' if c['channel'] == 'whatsapp' else 'Telegram'} · {c['contact_id']}"
-                + (
-                    f" · Needs staff ({html.escape(c['handover_reason'])} question)"
-                    if c.get("handover_reason") and not c["bot_enabled"]
-                    else ""
-                ),
-                csrf,
-                bool(c["bot_enabled"]),
-                "contact",
-                c["channel"],
-                c["contact_id"],
-            )
-            for c in contacts
-        ) or '<p class="muted">No chats yet.</p>'
+        contacts_html = "".join(_contact_row_html(c, csrf) for c in contacts) or (
+            '<p class="muted">No chats yet.</p>'
+        )
     else:
         global_html = contacts_html = new_contacts_html = import_html = (
             '<p class="muted">Switches are unavailable: DATABASE_URL is not configured.</p>'
@@ -678,10 +698,61 @@ def _import_form_html(csrf: str, result: str) -> str:
         + '<form method="post" action="/dashboard/import">'
         f'<input type="hidden" name="csrf_token" value="{esc(csrf)}">'
         '<textarea name="numbers" rows="6" required placeholder="+65 9123 4567, Jamie Tan&#10;'
-        '91234567&#10;0812-3456-789, Budi"></textarea>'
+        '91234567&#10;0812-3456-789, Patient name (Parent Name)"></textarea>'
         '<label><input type="checkbox" name="enabled" value="true"> '
         "Switch Sally ON for these chats (leave unticked to import them as OFF)</label>"
         '<button type="submit">Import chats</button></form>'
+    )
+
+
+def _contact_row_html(contact: dict, csrf: str) -> str:
+    channel = str(contact["channel"])
+    contact_id = str(contact["contact_id"])
+    canonical_label = str(contact.get("canonical_label") or "").strip()
+    legacy_label = str(contact.get("contact_label") or "").strip()
+    profile_name = str(contact.get("whatsapp_profile_name") or "").strip()
+    handover_reason = contact.get("handover_reason")
+
+    if channel == "whatsapp":
+        title = canonical_label or legacy_label or profile_name or contact_id
+        subtitle = f"WhatsApp · {contact_id}"
+        if not canonical_label and legacy_label:
+            subtitle += " · Existing label not yet verified"
+        if profile_name:
+            subtitle += f" · WhatsApp profile: {profile_name}"
+    else:
+        title = legacy_label or contact_id
+        subtitle = f"Telegram · {contact_id}"
+
+    if handover_reason and not contact["bot_enabled"]:
+        subtitle += f" · Needs staff ({handover_reason} question)"
+    row = _switch_row_html(
+        title,
+        subtitle,
+        csrf,
+        bool(contact["bot_enabled"]),
+        "contact",
+        channel,
+        contact_id,
+    )
+    if channel != "whatsapp":
+        return row
+
+    escaped_label = html.escape(canonical_label, quote=True)
+    escaped_csrf = html.escape(csrf, quote=True)
+    escaped_channel = html.escape(channel, quote=True)
+    escaped_contact_id = html.escape(contact_id, quote=True)
+    return (
+        '<div class="contact-entry">'
+        + row
+        + '<form class="label-form" method="post" action="/dashboard/contact-label">'
+        + f'<input type="hidden" name="csrf_token" value="{escaped_csrf}">'
+        + f'<input type="hidden" name="channel" value="{escaped_channel}">'
+        + f'<input type="hidden" name="contact_id" value="{escaped_contact_id}">'
+        + '<label>Canonical label (Patient name (Parent Name))'
+        + f'<input name="canonical_label" maxlength="200" required value="{escaped_label}" '
+        + 'placeholder="Patient name (Parent Name)"></label>'
+        + '<button type="submit">Save name</button></form></div>'
     )
 
 
@@ -719,15 +790,53 @@ async def dashboard_import(request: Request):
         raise HTTPException(status_code=503, detail="Dashboard storage is not configured.")
     contacts, skipped = parse_contact_lines(fields.get("numbers", [""])[0])
     enabled = fields.get("enabled", [""])[0] == "true"
-    added, existing = await asyncio.to_thread(
-        _dashboard_store.import_whatsapp_contacts, contacts, enabled
-    )
+    try:
+        added, existing = await asyncio.to_thread(
+            _dashboard_store.import_whatsapp_contacts, contacts, enabled
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     result = f"Added {added} chat(s) as {'ON' if enabled else 'OFF'}."
     if existing:
-        result += f" {existing} already existed and kept their current switch."
+        result += (
+            f" {existing} already existed; their switch was kept and any supplied "
+            "canonical label was updated."
+        )
     if skipped:
         result += f" Skipped {len(skipped)} unreadable number(s): {', '.join(skipped[:5])}."
     request.session["import_result"] = result
+    return RedirectResponse("/dashboard", status_code=303)
+
+
+@app.post("/dashboard/contact-label", include_in_schema=False)
+async def dashboard_contact_label(request: Request):
+    if not _dashboard_session_username(request):
+        return RedirectResponse("/dashboard/login", status_code=303)
+    body = await request.body()
+    if len(body) > 8192:
+        raise HTTPException(status_code=413, detail="Request too large.")
+    fields = parse_qs(body.decode("utf-8", errors="replace"), keep_blank_values=True)
+    if not _csrf_matches(request, fields.get("csrf_token", [""])[0]):
+        raise HTTPException(status_code=403, detail="Invalid dashboard request token.")
+    if _dashboard_store is None:
+        raise HTTPException(status_code=503, detail="Dashboard storage is not configured.")
+    channel = fields.get("channel", [""])[0]
+    if channel != "whatsapp":
+        raise HTTPException(
+            status_code=400,
+            detail="Canonical labels are only supported for WhatsApp.",
+        )
+    try:
+        updated = await asyncio.to_thread(
+            _dashboard_store.set_canonical_contact_label,
+            channel,
+            fields.get("contact_id", [""])[0],
+            fields.get("canonical_label", [""])[0],
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not updated:
+        raise HTTPException(status_code=404, detail="Unknown chat.")
     return RedirectResponse("/dashboard", status_code=303)
 
 
@@ -1104,7 +1213,9 @@ async def _process_message(phone: str, user_text: str):
                 logger.info("Proactive modification state saved for %s", phone)
 
     # Get AI response
-    ai_response = get_ai_response(user_text, history, CONFIG, KNOWLEDGE)
+    ai_response = get_ai_response(
+        user_text, history, CONFIG, KNOWLEDGE, whatsapp_phone=phone,
+    )
 
     # Check for intent
     intent, visible_response = extract_booking_intent(ai_response)
@@ -1139,6 +1250,26 @@ async def _process_message(phone: str, user_text: str):
             modification["awaiting_mc_confirmation"] = True
             _save_pending_modification(phone, modification)
             response = _RESCHEDULING_MC_QUESTION
+            HISTORY.add(phone, "assistant", response)
+            await WA.send_text(phone, response)
+            return
+        if modification:
+            contact_phone = modification.get("booking_phone") or details.get("booking_phone")
+            normalized_sender = normalize_phone(phone)
+            if not contact_phone and normalized_sender:
+                contact_phone = f"+{normalized_sender}"
+            if contact_phone:
+                details["booking_phone"] = contact_phone
+            else:
+                details.pop("booking_phone", None)
+        elif not details.get("booking_phone"):
+            normalized_sender = normalize_phone(phone)
+            sender_display = f"+{normalized_sender}" if normalized_sender else phone
+            response = (
+                f"May I use this WhatsApp number ({sender_display}) as the booking "
+                "contact number? Reply yes to confirm it, or send another number "
+                "including its country code."
+            )
             HISTORY.add(phone, "assistant", response)
             await WA.send_text(phone, response)
             return
@@ -1392,6 +1523,29 @@ async def _handle_booking_intent(
         HISTORY.add(phone, "assistant", error_msg)
         await WA.send_text(phone, error_msg)
         return
+    booking_phone = intent.get("booking_phone")
+    if pending_mod:
+        booking_phone = pending_mod.get("booking_phone") or booking_phone
+    if not booking_phone:
+        booking_phone = phone
+    if not booking_phone:
+        normalized_sender = normalize_phone(phone)
+        sender_display = f"+{normalized_sender}" if normalized_sender else phone
+        response = (
+            f"May I use this WhatsApp number ({sender_display}) as the booking "
+            "contact number? Reply yes to confirm it, or send another number "
+            "including its country code."
+        )
+        HISTORY.add(phone, "assistant", response)
+        await WA.send_text(phone, response)
+        return
+    normalized_booking_phone = normalize_phone(str(booking_phone))
+    if normalized_booking_phone is None:
+        response = "Please provide a valid booking contact phone number, including its country code."
+        HISTORY.add(phone, "assistant", response)
+        await WA.send_text(phone, response)
+        return
+    intent["booking_phone"] = f"+{normalized_booking_phone}"
     if cal is None and not (consultants and selected_consultant is None):
         error_msg = "Our administrative team will assist you with this booking."
         HISTORY.add(phone, "assistant", error_msg)
@@ -1600,6 +1754,10 @@ async def _handle_booking_intent(
             referral_name=intent["referral_name"],
             patient_age_group=age_group,
             observations=intent.get("observations", ""),
+            booking_phone=intent["booking_phone"],
+        )
+        await _save_confirmed_contact_label(
+            phone, intent["child_name"], intent["parent_name"]
         )
         modification_note = ""
         if pending_mod:
@@ -1672,6 +1830,7 @@ async def _handle_payment_flow(
         "user_name": intent["parent_name"],
         "child_name": intent["child_name"],
         "parent_name": intent["parent_name"],
+        "booking_phone": intent.get("booking_phone", ""),
         "referral_name": intent["referral_name"],
         "patient_age_group": patient_age_group,
         "observations": intent.get("observations", ""),
@@ -1754,6 +1913,10 @@ async def payment_webhook(request: Request):
                 referral_name=pending.get("referral_name", "None"),
                 patient_age_group=pending.get("patient_age_group", ""),
                 observations=pending.get("observations", ""),
+                booking_phone=pending.get("booking_phone", ""),
+            )
+            await _save_confirmed_contact_label(
+                phone, pending["child_name"], pending["parent_name"]
             )
             cal.release_slot(booking_date, booking_time)
             pending_modification = pending.get("pending_modification")

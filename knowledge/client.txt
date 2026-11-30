@@ -129,7 +129,25 @@ SAMPLE QUESTIONS:
 - Is there an elevator to the clinic?
 - Does the building have a lift?
 - Can we take the elevator to the clinic?
-ANSWER: Yes. Building management has confirmed that there is elevator access to the clinic.
+- Is there step-free access to the clinic?
+- Can we reach the clinic without using stairs?
+ANSWER: Yes. There is step-free access to the clinic via a lift.
+HUMAN REVIEW REQUIRED: NO
+
+FAQ ID: clinic_parking
+CATEGORY: location
+SAMPLE QUESTIONS:
+- Is there parking at the clinic?
+- Can I park at the clinic's location?
+ANSWER: Parking is available at the clinic's location.
+HUMAN REVIEW REQUIRED: NO
+
+FAQ ID: clinic_air_conditioning
+CATEGORY: facilities
+SAMPLE QUESTIONS:
+- Is the clinic air-conditioned?
+- Is the clinic fully air-conditioned?
+ANSWER: Yes. The clinic is fully air-conditioned.
 HUMAN REVIEW REQUIRED: NO
 
 FAQ ID: clinic_opening_hours
@@ -310,7 +328,7 @@ Our clinic hours are:
 To schedule an appointment, please provide:
 - The patient's full name and date of birth
 - Your full name
-- Your WhatsApp contact number
+- Your contact phone number, including country code
 - The referring person's name, if any
 - Your preferred day and time
 
