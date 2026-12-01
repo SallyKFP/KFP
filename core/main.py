@@ -41,9 +41,13 @@ from core.pending_booking import (
     preserve_observations,
     preserves_pending_booking,
 )
-from core.transcribe import transcribe_audio
 from core.rescheduling import is_within_rescheduling_window
-from core.whatsapp import WhatsAppClient, validate_webhook_signature
+from core.whatsapp import (
+    DialogClient,
+    WhatsAppClient,
+    validate_360dialog_webhook_signature,
+    validate_webhook_signature,
+)
 from modules.booking.calendar import (
     CalendarClient,
     Slot,
@@ -82,12 +86,22 @@ HISTORY = get_history()
 _dashboard_store: DashboardStore | None = None
 
 
-WA = WhatsAppClient(
-    phone_number_id=os.environ["WHATSAPP_PHONE_NUMBER_ID"],
-    access_token=os.environ["WHATSAPP_ACCESS_TOKEN"],
-)
-APP_SECRET = os.environ["WHATSAPP_APP_SECRET"]
-VERIFY_TOKEN = os.environ["WHATSAPP_VERIFY_TOKEN"]
+WHATSAPP_PROVIDER = os.environ.get("WHATSAPP_PROVIDER", "meta").strip().lower()
+if WHATSAPP_PROVIDER == "meta":
+    WA = WhatsAppClient(
+        phone_number_id=os.environ["WHATSAPP_PHONE_NUMBER_ID"],
+        access_token=os.environ["WHATSAPP_ACCESS_TOKEN"],
+    )
+    WHATSAPP_WEBHOOK_SECRET = os.environ["WHATSAPP_APP_SECRET"]
+elif WHATSAPP_PROVIDER == "360dialog":
+    WA = DialogClient(
+        api_key=os.environ["D360_API_KEY"],
+        messaging_api_url=os.environ["D360_MESSAGING_API_URL"],
+    )
+    WHATSAPP_WEBHOOK_SECRET = os.environ["D360_PLATFORM_SECRET"]
+else:
+    raise RuntimeError("WHATSAPP_PROVIDER must be 'meta' or '360dialog'.")
+VERIFY_TOKEN = os.environ.get("WHATSAPP_VERIFY_TOKEN", "")
 INTERNAL_SECRET = os.environ.get("INTERNAL_SECRET", "")
 MP_WEBHOOK_SECRET = os.environ.get("MP_WEBHOOK_SECRET", "")
 
@@ -973,8 +987,17 @@ async def verify_webhook(
 @app.post("/webhook")
 async def receive_message(request: Request):
     body = await request.body()
-    signature = request.headers.get("X-Hub-Signature-256", "")
-    if not validate_webhook_signature(body, signature, APP_SECRET):
+    if WHATSAPP_PROVIDER == "360dialog":
+        signature = request.headers.get("x-360dialog-signature", "")
+        valid_signature = validate_360dialog_webhook_signature(
+            body, signature, WHATSAPP_WEBHOOK_SECRET
+        )
+    else:
+        signature = request.headers.get("X-Hub-Signature-256", "")
+        valid_signature = validate_webhook_signature(
+            body, signature, WHATSAPP_WEBHOOK_SECRET
+        )
+    if not valid_signature:
         raise HTTPException(status_code=403, detail="Invalid signature")
 
     data = await request.json()
@@ -1045,18 +1068,8 @@ async def receive_message(request: Request):
     try:
         if msg_type == "text":
             user_text = message["text"]["body"]
-        elif msg_type == "audio":
-            media_id = message["audio"]["id"]
-            try:
-                audio_bytes, mime_type = await WA.download_media(media_id)
-                user_text = transcribe_audio(audio_bytes, mime_type)
-                logger.info("Audio transcribed for %s: %s", phone, user_text[:100])
-            except Exception as e:
-                logger.error("Audio transcription failed: %s", e)
-                await WA.send_text(phone, "I couldn't process your audio. Could you send it as text instead?")
-                return Response(status_code=200)
         else:
-            await WA.send_text(phone, "I can only process text and audio messages for now.")
+            await WA.send_text(phone, "I can only process text messages for now. Please send your request as text.")
             return Response(status_code=200)
 
     except (KeyError, IndexError):

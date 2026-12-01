@@ -438,6 +438,25 @@ def test_webhook_invalid_signature():
     assert resp.status_code == 403
 
 
+def test_360dialog_webhook_uses_platform_signature(mocker, monkeypatch):
+    secret = "360dialog-platform-secret"
+    monkeypatch.setattr("core.main.WHATSAPP_PROVIDER", "360dialog")
+    monkeypatch.setattr("core.main.WHATSAPP_WEBHOOK_SECRET", secret)
+    monkeypatch.setattr("core.main._sally_should_reply", mocker.AsyncMock(return_value=True))
+    process = mocker.patch("core.main._process_message", new_callable=mocker.AsyncMock)
+    body = _whatsapp_text_body().encode()
+    signature = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+
+    response = client.post(
+        "/webhook",
+        content=body,
+        headers={"x-360dialog-signature": signature, "Content-Type": "application/json"},
+    )
+
+    assert response.status_code == 200
+    process.assert_awaited_once_with("15551234567", "I need help from a consultant")
+
+
 def test_webhook_status_update_ignored():
     body = json.dumps({
         "entry": [{"changes": [{"value": {"statuses": [{"status": "delivered"}]}}]}]
@@ -637,6 +656,26 @@ def test_whatsapp_contact_is_registered_and_switch_controls_reply(mocker, monkey
     store.register_contact.assert_called_once_with("whatsapp", "15551234567", "Alex Parent")
     assert not store.add_message.called
     assert process.await_count == (1 if should_reply else 0)
+
+
+def test_whatsapp_audio_is_rejected_without_processing(mocker, monkeypatch):
+    monkeypatch.setattr("core.main.validate_webhook_signature", lambda *args: True)
+    monkeypatch.setattr("core.main._sally_should_reply", mocker.AsyncMock(return_value=True))
+    send = mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
+    process = mocker.patch("core.main._process_message", new_callable=mocker.AsyncMock)
+    payload = json.loads(_whatsapp_text_body())
+    message = payload["entry"][0]["changes"][0]["value"]["messages"][0]
+    message["type"] = "audio"
+    message["audio"] = {"id": "test-media"}
+
+    response = _post_signed_webhook(payload)
+
+    assert response.status_code == 200
+    send.assert_awaited_once_with(
+        "15551234567",
+        "I can only process text messages for now. Please send your request as text.",
+    )
+    process.assert_not_awaited()
 
 
 def test_booking_intent_creates_event_without_payments(mocker, isolated_pending_bookings):

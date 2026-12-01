@@ -18,6 +18,16 @@ def validate_webhook_signature(body: bytes, signature: str, app_secret: str) -> 
     return hmac.compare_digest(expected, signature)
 
 
+def validate_360dialog_webhook_signature(
+    body: bytes, signature: str, platform_secret: str
+) -> bool:
+    """Validate a 360dialog webhook HMAC-SHA256 signature."""
+    if not signature:
+        return False
+    expected = hmac.new(platform_secret.encode(), body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, signature)
+
+
 class WhatsAppClient:
     def __init__(self, phone_number_id: str, access_token: str):
         self._phone_number_id = phone_number_id
@@ -42,16 +52,30 @@ class WhatsAppClient:
             logger.error("WhatsApp send error %s: %s", resp.status_code, resp.text)
             resp.raise_for_status()
 
-    async def download_media(self, media_id: str) -> tuple[bytes, str]:
-        url = f"{WA_API_BASE}/{media_id}"
-        resp = await self._client.get(url, headers=self._headers)
-        resp.raise_for_status()
-        data = resp.json()
-        download_url = data["url"]
-        mime_type = data.get("mime_type", "audio/ogg")
-        media_resp = await self._client.get(download_url, headers=self._headers)
-        media_resp.raise_for_status()
-        return media_resp.content, mime_type
+
+class DialogClient:
+    def __init__(self, api_key: str, messaging_api_url: str):
+        self._api_key = api_key
+        url = messaging_api_url.rstrip("/")
+        self._messages_url = url if url.endswith("/messages") else f"{url}/messages"
+        self._client = httpx.AsyncClient(timeout=30)
+
+    async def send_text(self, to: str, text: str) -> None:
+        to = normalize_phone(to)
+        payload = {
+            "messaging_product": "whatsapp",
+            "to": to,
+            "type": "text",
+            "text": {"body": text},
+        }
+        response = await self._client.post(
+            self._messages_url,
+            json=payload,
+            headers={"D360-API-KEY": self._api_key},
+        )
+        if not response.is_success:
+            logger.error("360dialog send error %s: %s", response.status_code, response.text)
+            response.raise_for_status()
 
 
 class DialogSandboxClient:

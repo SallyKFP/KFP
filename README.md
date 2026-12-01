@@ -6,9 +6,9 @@
 > do not connect the clinic's number, production calendars, or patient data.
 > Configure `DATABASE_URL`, `DASHBOARD_ACCOUNTS`, and a strong
 > `DASHBOARD_SESSION_SECRET` in the staging service. The app also needs
-> `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_APP_SECRET`,
-> and `WHATSAPP_VERIFY_TOKEN` to start. Keep dashboard secure cookies enabled
-> over HTTPS. The dashboard is at `/dashboard`.
+> provider-specific WhatsApp credentials (see Configuration) to start.
+> Keep dashboard secure cookies enabled over HTTPS. The dashboard is at
+> `/dashboard`.
 >
 > Automatic takeover through the WhatsApp provider has not been verified.
 > The dashboard switches do not stop reminders, and Sally may reply when the
@@ -32,7 +32,6 @@ Service businesses -- dentists, nutritionists, physiotherapists, salons -- lose 
 | **Conversational booking** | Natural language via WhatsApp, powered by Claude |
 | **Real-time availability** | Google Calendar integration with slot locking |
 | **Full lifecycle** | Create, cancel, and modify appointments |
-| **Voice messages** | Audio transcribed via OpenAI Whisper |
 | **Smart dates** | "tomorrow", "next Wednesday", "next week" resolved to real dates |
 | **Reminders** | Automated WhatsApp messages 24h before appointments |
 | **Payments** | Optional Mercado Pago integration with checkout links |
@@ -124,8 +123,13 @@ cp .env.example .env
 
 Required for the WhatsApp server:
 - `ANTHROPIC_API_KEY` -- [Get one here](https://console.anthropic.com/)
-- `WHATSAPP_ACCESS_TOKEN` + `WHATSAPP_PHONE_NUMBER_ID` + `WHATSAPP_APP_SECRET` -- [Meta Developer Portal](https://developers.facebook.com/)
-- `WHATSAPP_VERIFY_TOKEN` -- any string you choose (must match webhook config)
+- `WHATSAPP_PROVIDER` -- `meta` (default) or `360dialog`
+- For `meta`: `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`,
+  `WHATSAPP_APP_SECRET`, and `WHATSAPP_VERIFY_TOKEN` -- [Meta Developer Portal](https://developers.facebook.com/)
+- For `360dialog`: `D360_API_KEY`, `D360_MESSAGING_API_URL`,
+  `D360_PLATFORM_SECRET`, and `WHATSAPP_PHONE_NUMBER_ID` -- use the channel
+  API key and Messaging API URL shown in 360dialog, plus the account's platform
+  secret
 
 For booking (optional):
 - `GOOGLE_SERVICE_ACCOUNT_JSON` -- base64-encoded Google service account credentials
@@ -164,9 +168,20 @@ Use [ngrok](https://ngrok.com/) for local development:
 ngrok http 8000
 ```
 
-Set the webhook URL in [Meta Developer Portal](https://developers.facebook.com/) -> WhatsApp -> Configuration:
+For Meta, set the webhook URL in [Meta Developer Portal](https://developers.facebook.com/) -> WhatsApp -> Configuration:
 - Callback URL: `https://your-ngrok-url.ngrok.io/webhook`
 - Verify token: same as your `WHATSAPP_VERIFY_TOKEN`
+
+For 360dialog, set the phone-number webhook URL to
+`https://your-service-domain/webhook` in 360dialog Hub: select the number,
+open **API Settings**, and edit the channel webhook.
+The app validates `x-360dialog-signature` using `D360_PLATFORM_SECRET`; do not
+use the channel API key as the webhook signing secret. Set
+`D360_API_KEY` and `D360_MESSAGING_API_URL` from the generated channel
+credentials, and use the account's platform secret for `D360_PLATFORM_SECRET`.
+Set `WHATSAPP_PROVIDER=360dialog` only after the production channel and webhook
+are ready. The phone number ID is still required to identify coexistence
+message echoes.
 
 ---
 
@@ -274,7 +289,6 @@ whatsapp-ai-receptionist/
 │   ├── main.py          # FastAPI app, webhook handlers, intent routing
 │   ├── ai.py            # Claude integration, system prompt, intent extraction
 │   ├── whatsapp.py      # WhatsApp Cloud API client
-│   ├── transcribe.py    # Whisper audio transcription
 │   ├── history.py       # Conversation history (Redis / in-memory)
 │   └── phone.py         # Phone number normalization
 ├── config/

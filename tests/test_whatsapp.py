@@ -1,7 +1,13 @@
 import hashlib
 import hmac
+import json
 import pytest
-from core.whatsapp import validate_webhook_signature, WhatsAppClient
+from core.whatsapp import (
+    DialogClient,
+    validate_360dialog_webhook_signature,
+    validate_webhook_signature,
+    WhatsAppClient,
+)
 
 SECRET = "test_app_secret"
 BODY = b'{"test": "data"}'
@@ -39,3 +45,41 @@ async def test_client_send_calls_api(httpx_mock):
     # No exception = pass
     request = httpx_mock.get_request()
     assert request.headers["Authorization"] == "Bearer token"
+
+
+@pytest.mark.asyncio
+async def test_360dialog_client_sends_with_channel_api_key(httpx_mock):
+    httpx_mock.add_response(
+        url="https://waba-v2.360dialog.io/messages",
+        json={"messages": [{"id": "msg_id"}]},
+    )
+    client = DialogClient(
+        api_key="channel-key",
+        messaging_api_url="https://waba-v2.360dialog.io",
+    )
+    await client.send_text("6591234567", "hello")
+
+    request = httpx_mock.get_request()
+    assert request.headers["D360-API-KEY"] == "channel-key"
+    assert request.headers.get("Authorization") is None
+    assert json.loads(request.content)["to"] == "6591234567"
+
+
+@pytest.mark.asyncio
+async def test_360dialog_client_accepts_messages_endpoint_url(httpx_mock):
+    endpoint = "https://waba-v2.360dialog.io/messages"
+    httpx_mock.add_response(url=endpoint, json={"messages": [{"id": "msg_id"}]})
+    client = DialogClient(api_key="channel-key", messaging_api_url=endpoint)
+
+    await client.send_text("6591234567", "hello")
+
+    assert str(httpx_mock.get_request().url) == endpoint
+
+
+def test_valid_360dialog_webhook_signature():
+    signature = hmac.new(SECRET.encode(), BODY, hashlib.sha256).hexdigest()
+    assert validate_360dialog_webhook_signature(BODY, signature, SECRET) is True
+
+
+def test_invalid_360dialog_webhook_signature():
+    assert validate_360dialog_webhook_signature(BODY, "invalid", SECRET) is False
