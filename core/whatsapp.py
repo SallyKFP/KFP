@@ -28,6 +28,31 @@ def validate_360dialog_webhook_signature(
     return hmac.compare_digest(expected, signature)
 
 
+def _error_summary(response: httpx.Response) -> str:
+    """Status plus provider error fields only; never the request body or recipient."""
+    summary = {"status": response.status_code}
+    try:
+        data = response.json()
+    except ValueError:
+        return str(summary)
+    if not isinstance(data, dict):
+        return str(summary)
+    error = data.get("error")
+    meta = data.get("meta")
+    if isinstance(error, dict):
+        for key in ("type", "code", "error_subcode", "message", "fbtrace_id"):
+            if key in error:
+                summary[key] = str(error[key])[:300]
+        details = error.get("error_data")
+        if isinstance(details, dict) and "details" in details:
+            summary["details"] = str(details["details"])[:300]
+    elif isinstance(meta, dict):
+        for key in ("http_code", "developer_message", "360dialog_trace_id"):
+            if key in meta:
+                summary[key] = str(meta[key])[:300]
+    return str(summary)
+
+
 def _template_payload(
     to: str,
     name: str,
@@ -76,7 +101,7 @@ class WhatsAppClient:
         }
         resp = await self._client.post(url, json=payload, headers=self._headers)
         if not resp.is_success:
-            logger.error('WhatsApp message delivery failed')
+            logger.error('WhatsApp message delivery failed: %s', _error_summary(resp))
             resp.raise_for_status()
 
     async def send_template(
@@ -94,7 +119,7 @@ class WhatsAppClient:
             headers=self._headers,
         )
         if not response.is_success:
-            logger.error("WhatsApp template delivery failed")
+            logger.error("WhatsApp template delivery failed: %s", _error_summary(response))
             response.raise_for_status()
 
 
@@ -119,7 +144,7 @@ class DialogClient:
             headers={"D360-API-KEY": self._api_key},
         )
         if not response.is_success:
-            logger.error('360dialog message delivery failed')
+            logger.error('360dialog message delivery failed: %s', _error_summary(response))
             response.raise_for_status()
 
     async def send_template(
@@ -136,7 +161,7 @@ class DialogClient:
             headers={"D360-API-KEY": self._api_key},
         )
         if not response.is_success:
-            logger.error("360dialog template delivery failed")
+            logger.error("360dialog template delivery failed: %s", _error_summary(response))
             response.raise_for_status()
 
 

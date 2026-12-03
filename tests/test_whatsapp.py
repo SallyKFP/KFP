@@ -135,3 +135,23 @@ def test_valid_360dialog_webhook_signature():
 
 def test_invalid_360dialog_webhook_signature():
     assert validate_360dialog_webhook_signature(BODY, "invalid", SECRET) is False
+
+
+def test_error_summary_keeps_provider_error_and_omits_body():
+    import httpx
+    from core.whatsapp import _error_summary
+
+    response = httpx.Response(
+        400,
+        json={"error": {"code": 132001, "message": "Template name does not exist", "secret": "x"}},
+    )
+    summary = _error_summary(response)
+    assert "132001" in summary and "Template name does not exist" in summary
+    assert "secret" not in summary
+
+
+def test_error_summary_handles_non_json():
+    import httpx
+    from core.whatsapp import _error_summary
+
+    assert "502" in _error_summary(httpx.Response(502, text="<html>bad gateway</html>"))
