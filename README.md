@@ -245,13 +245,83 @@ Conversation history is short-term context, not a permanent patient record: the 
 
 ---
 
+## Privacy boundary
+
+`core/privacy.py` uses local Presidio Analyzer/Anonymizer and a bundled spaCy model
+to sanitize each new user/assistant message before it enters Redis or in-memory
+history, including booking summaries and Calendar lookup results. WhatsApp,
+Telegram, and the 360dialog sandbox share this history pipeline. Messages retain
+opaque references; original identifying values remain in a separate backend map.
+The raw current message is used only transiently by local conversation logic.
+
+The system prompt is trusted clinic configuration, instructions, and public
+knowledge; it is not sanitized. Never interpolate raw patient/contact data into
+it. The sender's phone number has been removed from the prompt. Public clinic
+information and de-identified clinical context remain available to the assistant.
+Before an Anthropic request, stored references are validated and a lightweight
+known-value pass covers identifiers learned after older messages were saved.
+Presidio does not rescan stored history or the system prompt. Direct callers
+passing plain messages still sanitize those messages before using the API.
+
+Booking remains conversational. Identifiers become opaque, conversation-scoped
+references; only references present in the current request may be restored.
+Backend code restores real values for booking validation, patient-facing summaries,
+Calendar operations, and dashboard labels. DOB references are converted locally
+to ISO dates; ambiguous numeric DOBs prompt for YYYY-MM-DD rather than guessing.
+Scheduling dates/times remain readable. Existing WhatsApp bookings are still found
+by the sender's number entirely within the backend.
+
+Configure `REDIS_URL` on Railway so mappings survive restarts and work across
+workers. Mappings contain PII and require restricted access;
+their Redis keys are digests for namespacing, not anonymous identities. Entries
+expire seven days after their last privacy-layer use. Without Redis, mappings use
+bounded, expiring development memory and are lost on restart. If configured Redis,
+the local model, detection, or sanitization fails, the app does not call Anthropic
+and returns a fixed retry message. It never falls back to unredacted input.
+Sanitized history uses a new `history:v2:` namespace so old plaintext history
+cannot be mistaken for sanitized records. Legacy test history is not migrated;
+existing Redis keys expire under their original retention policy. Channel-specific
+namespaces isolate WhatsApp, Telegram, and sandbox conversations. In-memory
+history now also expires after seven days without activity. If sanitization fails,
+user messages are rejected; local assistant acknowledgements may still be sent
+directly but are omitted from history rather than stored unredacted.
+
+Install `requirements.txt` to install both Presidio packages and the pinned local
+spaCy model. `PRESIDIO_SPACY_MODEL` defaults to `en_core_web_sm`; other models must
+be installed before selecting them. There are no remote recognizers or runtime
+model downloads. The model increases deployment image size and memory use.
+The WhatsApp app and sandbox warm the detector, public-knowledge cache, and
+anonymizer during FastAPI startup, before serving requests. The Telegram chat
+runner does the same before polling. If warmup fails, startup fails instead of
+accepting chats with an unavailable privacy engine. The cached detector remains
+in process memory and is reused; no periodic warmup task is needed. Each worker
+has its own model copy, so additional workers increase memory consumption.
+
+Detection combines NER, Singapore phone/NRIC patterns, romanized-name patterns,
+labelled names/DOBs/addresses, answers to specific name questions, known-value
+matching, and identifiers read from Calendar. Automated detection can still miss
+unfamiliar names, spellings, scripts, and indirectly identifying narratives.
+Chinese-character contextual patterns are included; this is not a full Chinese
+language NER pipeline. Validate additional languages and clinic-specific examples
+before using them with real patient data. Passing tests does not guarantee that
+all free-text identifiers will be found.
+
+Operational log statements contain fixed messages only: no patient identifiers,
+chat/booking payloads, Calendar summaries, or clinical content. Exception details
+and stacks are suppressed, dependency log contents are replaced with generic
+notices, and Railway disables HTTP access logs. The separate identifier map,
+pending booking records, and Google Calendar still contain the information needed
+by the clinic. Sanitized history is pseudonymized, not anonymous while its map exists.
+
+Run the privacy tests with `python -m pytest tests/test_privacy.py -q`.
+
 ## Testing
 
 ```bash
 pytest tests/ -v
 ```
 
-45 tests covering webhook handling, AI intent extraction, calendar operations, payment flows, reminders, configuration, and Telegram setup.
+Tests cover privacy boundaries, webhook handling, AI intent extraction, calendar operations, payment flows, reminders, configuration, and Telegram setup.
 
 ---
 
@@ -303,7 +373,7 @@ whatsapp-ai-receptionist/
 ├── knowledge/
 │   └── client.txt       # Business knowledge base
 ├── config.yaml          # Per-client configuration
-└── tests/               # 45 tests
+└── tests/               # Automated tests
 ```
 
 ---

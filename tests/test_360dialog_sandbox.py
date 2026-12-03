@@ -8,6 +8,23 @@ from core.sandbox import app
 from core.whatsapp import DialogSandboxClient
 
 RECIPIENT = "6591234567"
+
+
+def test_sandbox_warmup_failure_prevents_startup(monkeypatch, mocker):
+    from core.privacy import PrivacyError
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
+    monkeypatch.setenv("D360_SANDBOX_API_KEY", "test")
+    monkeypatch.setenv("D360_SANDBOX_RECIPIENT", RECIPIENT)
+    mocker.patch("core.sandbox.load_config", return_value={})
+    mocker.patch("core.sandbox.load_knowledge", return_value="")
+    mocker.patch("core.sandbox.warm_privacy", side_effect=PrivacyError())
+    whatsapp = mocker.patch("core.sandbox.DialogSandboxClient")
+    with pytest.raises(PrivacyError), TestClient(app):
+        pytest.fail("Sandbox served requests before privacy warmup succeeded")
+    whatsapp.assert_not_called()
+
+
 @pytest.fixture
 def sandbox_client(monkeypatch, mocker):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "fake-ai-key")

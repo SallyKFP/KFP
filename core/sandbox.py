@@ -11,6 +11,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from config.loader import load_config
 from core.ai import get_ai_response, load_knowledge
 from core.history import InMemoryHistory
+from core.privacy import PRIVACY_UNAVAILABLE, PrivacyError, sanitize_message, warm_privacy
 from core.whatsapp import DialogSandboxClient
 
 logger = logging.getLogger(__name__)
@@ -36,7 +37,10 @@ async def lifespan(app: FastAPI):
         "modules": {**config.get("modules", {}), "booking": False, "payments": False, "reminders": False},
     }
     app.state.knowledge = load_knowledge()
-    app.state.history = InMemoryHistory()
+    await asyncio.to_thread(warm_privacy, app.state.config, app.state.knowledge)
+    logger.info("Privacy engine ready")
+    app.state.history = InMemoryHistory(channel="sandbox", config=app.state.config,
+                                       knowledge=app.state.knowledge)
     app.state.recipient = recipient
     app.state.processed_ids = set()
     app.state.lock = asyncio.Lock()
@@ -80,24 +84,35 @@ async def webhook(request: Request):
         async with request.app.state.lock:
             if message_id in request.app.state.processed_ids:
                 continue
+            safe_text = None
             if message.get("type") == "text":
                 text = message.get("text", {}).get("body")
                 if not isinstance(text, str) or not text:
                     raise HTTPException(status_code=400, detail="Invalid text message.")
-                history = request.app.state.history.get(sender)
-                reply = await asyncio.to_thread(
-                    get_ai_response, text, history, request.app.state.config, request.app.state.knowledge
-                )
+                try:
+                    history = request.app.state.history.get(sender)
+                    safe_text = sanitize_message(
+                        text, role="user", scope=f"sandbox:{sender}", previous=history,
+                        config=request.app.state.config, knowledge=request.app.state.knowledge,
+                    )
+                    reply = await asyncio.to_thread(
+                        get_ai_response, text, history, request.app.state.config, request.app.state.knowledge,
+                        privacy_scope=f"sandbox:{sender}", sanitized_user_message=safe_text,
+                    )
+                except PrivacyError:
+                    logger.error("Sandbox message blocked: private history unavailable")
+                    reply = PRIVACY_UNAVAILABLE
             else:
                 text = None
                 reply = "The sandbox supports text messages only. Please send a text message."
             try:
                 await request.app.state.whatsapp.send_text(sender, reply)
             except Exception:
-                logger.exception("Could not send sandbox reply")
+                logger.error('Could not send sandbox reply')
                 raise HTTPException(status_code=503, detail="Could not send sandbox reply.")
             if text is not None:
-                request.app.state.history.add(sender, "user", text)
+                if safe_text is not None:
+                    request.app.state.history.add(sender, "user", safe_text)
                 request.app.state.history.add(sender, "assistant", reply)
             request.app.state.processed_ids.add(message_id)
     return Response(status_code=200)
