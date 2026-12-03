@@ -30,6 +30,7 @@ from core.confirmation import (
 )
 from core.dashboard_store import DashboardStore, normalize_phone
 from core.history import get_history
+from core.privacy import PRIVACY_UNAVAILABLE, PrivacyError, remember_calendar_events, warm_privacy
 from core.patient_dates import validate_patient_dob
 from core.pending_booking import (
     PENDING_BOOKINGS,
@@ -165,7 +166,7 @@ async def _sally_should_reply(chat_id: int, contact_label: str | None = None) ->
             _dashboard_store.register_contact, "telegram", str(chat_id), contact_label
         )
     except Exception:
-        logger.exception("Could not read dashboard switches; Sally will reply")
+        logger.error('Could not read dashboard switches; Sally will reply')
         return True
 
 
@@ -178,7 +179,7 @@ async def _pause_for_handover(chat_id: int, reason: str) -> None:
             _dashboard_store.pause_for_handover, "telegram", str(chat_id), reason
         )
     except Exception:
-        logger.exception("Could not pause chat for staff handover")
+        logger.error('Could not pause chat for staff handover')
 
 
 async def _reminder_allowed(channel: str, contact_id: str) -> bool:
@@ -188,7 +189,7 @@ async def _reminder_allowed(channel: str, contact_id: str) -> bool:
     try:
         return await asyncio.to_thread(_dashboard_store.is_contact_enabled, channel, contact_id)
     except Exception:
-        logger.exception("Could not read dashboard switches; reminder not sent")
+        logger.error('Could not read dashboard switches; reminder not sent')
         return False
 
 
@@ -271,6 +272,7 @@ def _find_telegram_events(config: dict, chat_id: int) -> list[dict]:
             if consultant_name:
                 event["consultant"] = consultant_name
             events.append(event)
+    remember_calendar_events(f"telegram:{chat_id}", events)
     return sorted(events, key=lambda event: event.get("start_datetime", ""))
 
 
@@ -334,7 +336,7 @@ async def _handle_telegram_attendance_confirmation(
             chat_id,
         )
     except Exception:
-        logger.exception("Could not check pending Telegram reminders")
+        logger.error('Could not check pending Telegram reminders')
         response = (
             "I couldn't check your appointment reminders just now. "
             "Attendance hasn't been confirmed; please try again later."
@@ -501,7 +503,7 @@ def _create_telegram_booking(
             str(timezone),
         )
     except ValueError as exc:
-        logger.info("Telegram booking slot rejected: %s", exc)
+        logger.info('Telegram booking slot rejected')
         raise ValueError("Could you share another preferred date and time?") from exc
 
     consultants = _configured_consultants(config)
@@ -599,9 +601,7 @@ def _create_telegram_booking(
                 pending_modification["id"]
             )
         except Exception:
-            logger.exception(
-                "New Telegram appointment was created but the old appointment could not be removed"
-            )
+            logger.error('New Telegram appointment was created but the old appointment could not be removed')
             modification_note = (
                 " The new appointment is booked, but the previous appointment could "
                 "not be removed. Please contact the clinic to remove the duplicate."
@@ -650,7 +650,7 @@ def _check_telegram_availability(
             str(timezone),
         )
     except ValueError as exc:
-        logger.info("Telegram availability slot rejected: %s", exc)
+        logger.info('Telegram availability slot rejected')
         raise ValueError("Could you share another preferred date and time?") from exc
 
     consultant_name = str(intent.get("consultant", "")).strip() or None
@@ -770,7 +770,7 @@ async def _handle_book_command(
     except ValueError as exc:
         response_text = str(exc)
     except Exception:
-        logger.exception("Telegram calendar booking failed")
+        logger.error('Telegram calendar booking failed')
         response_text = "Our administrative team will assist you with this booking."
     else:
         response_text = confirmation
@@ -850,7 +850,7 @@ async def _handle_telegram_cancellation_confirmed(
                 calendar = _calendar_client_for_event(config, event)
                 await asyncio.to_thread(calendar.delete_event, event["id"])
             except Exception:
-                logger.exception("Failed to cancel Telegram appointment %s", event["id"])
+                logger.error('Telegram appointment cancellation failed')
                 response = (
                     "I couldn't cancel the appointment just now. It has not been "
                     "confirmed as cancelled; please try again or contact the clinic."
@@ -985,7 +985,7 @@ async def _start_telegram_modification(
             and _telegram_modification_requires_mc(config, event)
         )
     except (TypeError, ValueError):
-        logger.exception("Could not verify Telegram rescheduling window for chat %s", chat_id)
+        logger.error('Telegram rescheduling window verification failed')
         response = "I couldn't verify the rescheduling window. Please contact the clinic directly."
     else:
         if needs_mc:
@@ -1070,11 +1070,7 @@ async def _handle_update(
         logger.warning("Ignored Telegram message from a non-private chat")
         return
     if user_id not in allowed_user_ids:
-        logger.warning(
-            "Ignored Telegram message from a user not in the configured allowlist "
-            "(%d IDs loaded)",
-            len(allowed_user_ids),
-        )
+        logger.warning('Ignored Telegram message from a user not in the configured allowlist')
         return
     if chat_id is None:
         logger.warning("Ignored Telegram message without a chat ID")
@@ -1155,10 +1151,7 @@ async def _handle_update(
                     or _telegram_modification_requires_mc(config, modification)
                 )
             except (TypeError, ValueError):
-                logger.exception(
-                    "Could not verify Telegram rescheduling window for chat %s",
-                    chat_id,
-                )
+                logger.error('Telegram rescheduling window verification failed')
                 response = "I couldn't verify the rescheduling window. Please contact the clinic directly."
                 history.add(str(user_id), "assistant", response)
                 await _reply_to_message(client, token, chat_id, response)
@@ -1220,7 +1213,7 @@ async def _handle_update(
                 fields[1],
             )
         except Exception:
-            logger.exception("Telegram appointment lookup failed")
+            logger.error('Telegram appointment lookup failed')
             response = "I couldn't look up the appointment just now. Please try again later."
         else:
             if appointment is None:
@@ -1247,8 +1240,13 @@ async def _handle_update(
         await _reply_to_message(client, token, chat_id, response)
         return
 
-    conversation = history.get(str(user_id))
-    history.add(str(user_id), "user", user_text)
+    try:
+        conversation = history.get(str(user_id))
+        sanitized_user_message = history.add(str(user_id), "user", user_text)
+    except PrivacyError:
+        logger.error("Telegram message blocked: private history unavailable")
+        await _reply_to_message(client, token, chat_id, PRIVACY_UNAVAILABLE)
+        return
     pending = PENDING_BOOKINGS.get(key)
     booking_prompt = pending is not None and pending.awaiting_confirmation
     booking_question = awaiting_booking_information(conversation)
@@ -1402,9 +1400,11 @@ async def _handle_update(
             config,
             knowledge,
             telegram_live_availability=True,
+            privacy_scope=f"telegram:{chat_id}",
+            sanitized_user_message=sanitized_user_message,
         )
     except anthropic.APIError:
-        logger.exception("Claude request failed while handling a Telegram message")
+        logger.error('Claude request failed while handling a Telegram message')
         await _reply_to_message(
             client,
             token,
@@ -1440,10 +1440,7 @@ async def _handle_update(
                     or _telegram_modification_requires_mc(config, modification)
                 )
             except (TypeError, ValueError):
-                logger.exception(
-                    "Could not verify Telegram rescheduling window for chat %s",
-                    chat_id,
-                )
+                logger.error('Telegram rescheduling window verification failed')
                 response = "I couldn't verify the rescheduling window. Please contact the clinic directly."
                 history.add(str(user_id), "assistant", response)
                 await _reply_to_message(client, token, chat_id, response)
@@ -1508,7 +1505,7 @@ async def _handle_update(
         except ValueError as exc:
             response = str(exc)
         except Exception:
-            logger.exception("Telegram availability range check failed")
+            logger.error('Telegram availability range check failed')
             response = "I couldn't check availability just now. Please try again shortly."
         history.add(str(user_id), "assistant", response)
         await _reply_to_message(client, token, chat_id, response)
@@ -1529,7 +1526,7 @@ async def _handle_update(
                     parent_name,
                 )
             except Exception:
-                logger.exception("Telegram appointment lookup failed")
+                logger.error('Telegram appointment lookup failed')
                 response = "I couldn't look up the appointment just now. Please try again later."
             else:
                 if appointment is None:
@@ -1568,7 +1565,7 @@ async def _handle_update(
         except ValueError as exc:
             availability_response = str(exc)
         except Exception:
-            logger.exception("Telegram calendar availability check failed")
+            logger.error('Telegram calendar availability check failed')
             availability_response = (
                 "I couldn't check the calendar just now. The time is not confirmed as available; "
                 "please try again shortly."
@@ -1652,7 +1649,7 @@ async def _telegram_reminder_schedule(token: str, config: dict):
             return await run_telegram_reminders(token, config)
 
         reminder_task = asyncio.create_task(run_daily_reminders(timezone, "Telegram", send))
-        logger.info("Telegram reminders scheduled for 09:00 %s", timezone)
+        logger.info('Telegram daily reminders scheduled')
     try:
         yield
     finally:
@@ -1667,7 +1664,9 @@ async def _telegram_reminder_schedule(token: str, config: dict):
 async def run_bot(token: str, allowed_user_ids: set[int]) -> None:
     config = load_config()
     knowledge = load_knowledge()
-    history = get_history()
+    await asyncio.to_thread(warm_privacy, config, knowledge)
+    logger.info("Privacy engine ready")
+    history = get_history(channel="telegram", config=config, knowledge=knowledge)
     offset = None
     conflicts = 0
 
@@ -1677,8 +1676,8 @@ async def run_bot(token: str, allowed_user_ids: set[int]) -> None:
         _telegram_dashboard_storage(),
     ):
         bot = await _telegram_request(client, token, "getMe")
-        logger.info("Telegram development bot started as @%s", bot.get("username", "unknown"))
-        logger.info("Telegram allowlist loaded with %d user IDs", len(allowed_user_ids))
+        logger.info('Telegram development bot started')
+        logger.info('Telegram allowlist loaded')
 
         while True:
             try:
@@ -1702,19 +1701,10 @@ async def run_bot(token: str, allowed_user_ids: set[int]) -> None:
                             "Telegram polling conflict did not clear. Stop any other "
                             "bot polling processes or webhook."
                         ) from exc
-                    logger.warning(
-                        "%s Another copy is polling; retrying in %ds (%d/%d).",
-                        str(exc).replace(token, "[redacted]"),
-                        CONFLICT_RETRY_SECONDS,
-                        conflicts,
-                        CONFLICT_MAX_RETRIES,
-                    )
+                    logger.warning('Another Telegram instance is polling; retry scheduled')
                     await asyncio.sleep(CONFLICT_RETRY_SECONDS)
                     continue
-                logger.error(
-                    "Telegram polling failed: %s",
-                    str(exc).replace(token, "[redacted]"),
-                )
+                logger.error('Telegram polling failed')
                 await asyncio.sleep(5)
                 continue
 
@@ -1732,7 +1722,7 @@ async def run_bot(token: str, allowed_user_ids: set[int]) -> None:
                         knowledge=knowledge,
                     )
                 except (httpx.HTTPError, RuntimeError):
-                    logger.exception("Failed to handle Telegram update %s", update["update_id"])
+                    logger.error('Telegram update processing failed')
 
 
 async def send_telegram_reminders_with_token(
@@ -1787,7 +1777,7 @@ async def main() -> None:
     if args.send_reminders:
         config = load_config()
         sent = await run_telegram_reminders(token, config)
-        logger.info("Sent %d Telegram appointment reminder(s)", sent)
+        logger.info('Telegram reminder run complete')
         return
     if not os.environ.get("ANTHROPIC_API_KEY"):
         raise RuntimeError("Set ANTHROPIC_API_KEY in your .env file to enable Claude replies")

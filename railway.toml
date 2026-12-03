@@ -2,6 +2,6 @@
 builder = "NIXPACKS"
 
 [deploy]
-startCommand = "uvicorn core.main:app --host 0.0.0.0 --port $PORT"
+startCommand = "uvicorn core.main:app --host 0.0.0.0 --port $PORT --no-access-log"
 healthcheckPath = "/"
 restartPolicyType = "ON_FAILURE"

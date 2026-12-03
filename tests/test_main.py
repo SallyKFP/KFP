@@ -349,6 +349,29 @@ def test_configured_database_is_initialized_on_app_startup(mocker, monkeypatch):
     store.initialize.assert_called_once_with()
 
 
+def test_privacy_is_warm_before_app_accepts_requests(mocker, monkeypatch):
+    from core.main import KNOWLEDGE
+
+    config = {"modules": {"reminders": False}}
+    monkeypatch.setattr("core.main.CONFIG", config)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    warm = mocker.patch("core.main.warm_privacy")
+    with TestClient(app) as app_client:
+        warm.assert_called_once_with(config, KNOWLEDGE)
+        assert app_client.get("/").status_code == 200
+
+
+def test_privacy_warmup_failure_prevents_app_startup(mocker, monkeypatch):
+    from core.privacy import PrivacyError
+
+    monkeypatch.setenv("DATABASE_URL", "postgresql://test")
+    mocker.patch("core.main.warm_privacy", side_effect=PrivacyError())
+    store = mocker.patch("core.main.DashboardStore")
+    with pytest.raises(PrivacyError), TestClient(app):
+        pytest.fail("App served requests before privacy warmup succeeded")
+    store.assert_not_called()
+
+
 def test_daily_reminder_scheduler_targets_nine_am_singapore():
     from datetime import datetime
     import pytz

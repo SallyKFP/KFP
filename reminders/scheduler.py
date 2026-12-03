@@ -30,9 +30,9 @@ async def run_daily_reminders(
         await asyncio.sleep(seconds_until_next_reminder(datetime.now(pytz.UTC), timezone))
         try:
             result = await send()
-            logger.info("%s scheduled reminders complete: %s", channel, result)
+            logger.info('Scheduled reminder run complete')
         except Exception:
-            logger.exception("%s scheduled reminder run failed", channel)
+            logger.error('Scheduled reminder run failed')
 
 
 def extract_phone_from_description(description: str) -> str | None:
@@ -173,14 +173,14 @@ async def send_reminders(config: dict, calendar_service, wa_client, should_send=
             description = event.get("description", "")
             phone = extract_phone_from_description(description)
             if not phone:
-                logger.warning("No phone in event: %s", event.get("summary"))
+                logger.warning('Reminder skipped because contact number is missing')
                 continue
             if not extract_patient_name(event):
-                logger.warning("No patient name in event: %s", event.get("summary"))
+                logger.warning('Reminder skipped because patient name is missing')
                 continue
             start_raw = event.get("start", {}).get("dateTime", "")
             if not start_raw:
-                logger.warning("No start time in event: %s", event.get("summary"))
+                logger.warning('Reminder skipped because start time is missing')
                 continue
             start_date = datetime.fromisoformat(start_raw).astimezone(
                 pytz.timezone(config["client"].get("timezone", "UTC"))
@@ -206,7 +206,7 @@ async def send_reminders(config: dict, calendar_service, wa_client, should_send=
                 start_date,
             )
             sent += 1
-            logger.info("Reminder sent to %s for event %s", phone, event.get("summary"))
+            logger.info('WhatsApp reminder sent')
 
     return sent
 
@@ -233,7 +233,7 @@ async def send_telegram_reminders(config: dict, calendar_service, send_message, 
             if chat_id is None or not start_raw:
                 continue
             if not extract_patient_name(event):
-                logger.warning("No patient name in event: %s", event.get("summary"))
+                logger.warning('Reminder skipped because patient name is missing')
                 continue
 
             start_date = datetime.fromisoformat(start_raw).astimezone(tz).date().isoformat()
@@ -256,6 +256,6 @@ async def send_telegram_reminders(config: dict, calendar_service, send_message, 
                 start_date,
             )
             sent += 1
-            logger.info("Telegram reminder sent to chat %s for event %s", chat_id, event.get("summary"))
+            logger.info('Telegram reminder sent')
 
     return sent

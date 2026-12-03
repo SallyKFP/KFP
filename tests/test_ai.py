@@ -87,7 +87,8 @@ def test_booking_prompt_offers_whatsapp_number_and_allows_alternate_contact():
         whatsapp_phone="6591234567",
     )
 
-    assert "whether the parent confirms this WhatsApp number +6591234567" in prompt
+    assert "whether the parent confirms the number they are messaging from" in prompt
+    assert "6591234567" not in prompt
     assert "provide another number" in prompt
     assert '"booking_phone": "<confirmed contact number>"' in prompt
 
