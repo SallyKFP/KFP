@@ -137,21 +137,26 @@ def test_invalid_360dialog_webhook_signature():
     assert validate_360dialog_webhook_signature(BODY, "invalid", SECRET) is False
 
 
-def test_error_summary_keeps_provider_error_and_omits_body():
+def test_failure_reason_is_static_category_without_provider_text(caplog):
+    import logging
     import httpx
-    from core.whatsapp import _error_summary
+    from core.whatsapp import _log_failure_reason
 
     response = httpx.Response(
         400,
-        json={"error": {"code": 132001, "message": "Template name does not exist", "secret": "x"}},
+        json={"error": {"code": 132001, "message": "Template Zqv does not exist for +6281234567890"}},
     )
-    summary = _error_summary(response)
-    assert "132001" in summary and "Template name does not exist" in summary
-    assert "secret" not in summary
+    with caplog.at_level(logging.ERROR):
+        _log_failure_reason(response)
+    assert "template name or language not found" in caplog.text
+    assert "Zqv" not in caplog.text and "6281234567890" not in caplog.text
 
 
-def test_error_summary_handles_non_json():
+def test_failure_reason_handles_non_json(caplog):
+    import logging
     import httpx
-    from core.whatsapp import _error_summary
+    from core.whatsapp import _log_failure_reason
 
-    assert "502" in _error_summary(httpx.Response(502, text="<html>bad gateway</html>"))
+    with caplog.at_level(logging.ERROR):
+        _log_failure_reason(httpx.Response(502, text="<html>bad gateway</html>"))
+    assert "provider server error" in caplog.text

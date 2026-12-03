@@ -28,29 +28,40 @@ def validate_360dialog_webhook_signature(
     return hmac.compare_digest(expected, signature)
 
 
-def _error_summary(response: httpx.Response) -> str:
-    """Status plus provider error fields only; never the request body or recipient."""
-    summary = {"status": response.status_code}
+def _error_code(response: httpx.Response) -> int | None:
     try:
-        data = response.json()
-    except ValueError:
-        return str(summary)
-    if not isinstance(data, dict):
-        return str(summary)
-    error = data.get("error")
-    meta = data.get("meta")
-    if isinstance(error, dict):
-        for key in ("type", "code", "error_subcode", "message", "fbtrace_id"):
-            if key in error:
-                summary[key] = str(error[key])[:300]
-        details = error.get("error_data")
-        if isinstance(details, dict) and "details" in details:
-            summary["details"] = str(details["details"])[:300]
-    elif isinstance(meta, dict):
-        for key in ("http_code", "developer_message", "360dialog_trace_id"):
-            if key in meta:
-                summary[key] = str(meta[key])[:300]
-    return str(summary)
+        error = response.json().get("error")
+        return int(error["code"])
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return None
+
+
+def _log_failure_reason(response: httpx.Response) -> None:
+    """Log a fixed category for a failed send; never provider text or payload."""
+    status = response.status_code
+    code = _error_code(response)
+    if status in (401, 403) or code == 190:
+        logger.error("Delivery failure reason: authentication or permission")
+    elif code == 132001:
+        logger.error("Delivery failure reason: template name or language not found")
+    elif code in (132000, 132012):
+        logger.error("Delivery failure reason: template parameters do not match")
+    elif code in (132015, 132016):
+        logger.error("Delivery failure reason: template paused or disabled")
+    elif code in (131030, 131026):
+        logger.error("Delivery failure reason: recipient not allowed or unreachable")
+    elif code == 131047:
+        logger.error("Delivery failure reason: outside the 24-hour reply window")
+    elif status == 429 or code in (130429, 131056):
+        logger.error("Delivery failure reason: rate limited")
+    elif status >= 500:
+        logger.error("Delivery failure reason: provider server error")
+    elif status == 404:
+        logger.error("Delivery failure reason: endpoint not found")
+    elif status >= 400:
+        logger.error("Delivery failure reason: request rejected by provider")
+    else:
+        logger.error("Delivery failure reason: unknown")
 
 
 def _template_payload(
@@ -101,7 +112,8 @@ class WhatsAppClient:
         }
         resp = await self._client.post(url, json=payload, headers=self._headers)
         if not resp.is_success:
-            logger.error('WhatsApp message delivery failed: %s', _error_summary(resp))
+            logger.error("WhatsApp message delivery failed")
+            _log_failure_reason(resp)
             resp.raise_for_status()
 
     async def send_template(
@@ -119,7 +131,8 @@ class WhatsAppClient:
             headers=self._headers,
         )
         if not response.is_success:
-            logger.error("WhatsApp template delivery failed: %s", _error_summary(response))
+            logger.error("WhatsApp template delivery failed")
+            _log_failure_reason(response)
             response.raise_for_status()
 
 
@@ -144,7 +157,8 @@ class DialogClient:
             headers={"D360-API-KEY": self._api_key},
         )
         if not response.is_success:
-            logger.error('360dialog message delivery failed: %s', _error_summary(response))
+            logger.error("360dialog message delivery failed")
+            _log_failure_reason(response)
             response.raise_for_status()
 
     async def send_template(
@@ -161,7 +175,8 @@ class DialogClient:
             headers={"D360-API-KEY": self._api_key},
         )
         if not response.is_success:
-            logger.error("360dialog template delivery failed: %s", _error_summary(response))
+            logger.error("360dialog template delivery failed")
+            _log_failure_reason(response)
             response.raise_for_status()
 
 
