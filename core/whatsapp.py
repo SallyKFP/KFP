@@ -58,8 +58,12 @@ def _log_failure_reason(response: httpx.Response) -> None:
         logger.error("Delivery failure reason: provider server error")
     elif status == 404:
         logger.error("Delivery failure reason: endpoint not found")
-    elif code in (100, 131008, 131009):
-        logger.error("Delivery failure reason: invalid or missing parameter")
+    elif code == 131008:
+        logger.error("Delivery failure reason: required parameter missing")
+    elif code == 131009:
+        logger.error("Delivery failure reason: parameter value not valid")
+    elif code == 100:
+        logger.error("Delivery failure reason: invalid request parameter")
     elif code in (131005, 131037):
         logger.error("Delivery failure reason: sender account access or display name issue")
     elif code in (131042, 131048, 131049):
