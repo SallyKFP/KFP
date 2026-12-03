@@ -160,3 +160,17 @@ def test_failure_reason_handles_non_json(caplog):
     with caplog.at_level(logging.ERROR):
         _log_failure_reason(httpx.Response(502, text="<html>bad gateway</html>"))
     assert "provider server error" in caplog.text
+
+
+def test_failure_reason_distinguishes_unknown_code_from_unknown_format(caplog):
+    import logging
+    import httpx
+    from core.whatsapp import _log_failure_reason
+
+    with caplog.at_level(logging.ERROR):
+        _log_failure_reason(httpx.Response(400, json={"error": {"code": 999999}}))
+        _log_failure_reason(httpx.Response(400, json={"meta": {"http_code": 400}}))
+        _log_failure_reason(httpx.Response(400, json={"error": {"code": 131009}}))
+    assert "provider error code not recognised" in caplog.text
+    assert "unexpected format" in caplog.text
+    assert "invalid or missing parameter" in caplog.text
