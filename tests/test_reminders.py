@@ -36,14 +36,17 @@ async def test_failed_whatsapp_send_does_not_mark_reminder_sent():
     config = {
         "client": {"timezone": "Asia/Singapore"},
         "booking": {"calendar_id": "test@calendar"},
-        "reminders": {"message_template": "Reminder for {patient}"},
+        "reminders": {
+            "message_template": "Reminder for {patient}",
+            "whatsapp_template": {"name": "appointment_reminder", "language_code": "en"},
+        },
     }
     service = MagicMock()
     service.events().list().execute.return_value = {"items": [
         make_mock_event("Consultation - Jane", "Phone: 6591234567", "2026-11-11T10:00:00+08:00")
     ]}
     wa = MagicMock()
-    wa.send_text = AsyncMock(side_effect=RuntimeError("send failed"))
+    wa.send_template = AsyncMock(side_effect=RuntimeError("send failed"))
     with pytest.raises(RuntimeError, match="send failed"):
         await send_reminders(config, service, wa)
     service.events().patch.assert_not_called()
@@ -114,7 +117,10 @@ async def test_send_reminders_sends_message_for_each_event():
     config = {
         "client": {"timezone": "America/Argentina/Buenos_Aires"},
         "booking": {"calendar_id": "test@calendar"},
-        "reminders": {"message_template": "Reminder for {patient} with {consultant} on {date} at {time}."},
+        "reminders": {
+            "message_template": "Reminder for {patient} with {consultant} on {date} at {time}.",
+            "whatsapp_template": {"name": "appointment_reminder", "language_code": "en"},
+        },
     }
 
     mock_service = MagicMock()
@@ -129,7 +135,7 @@ async def test_send_reminders_sends_message_for_each_event():
     }
 
     mock_wa = MagicMock()
-    mock_wa.send_text = AsyncMock()
+    mock_wa.send_template = AsyncMock()
 
     count = await send_reminders(config, mock_service, mock_wa)
     assert count == 1
@@ -137,10 +143,15 @@ async def test_send_reminders_sends_message_for_each_event():
     assert datetime.fromisoformat(query["timeMin"]).date() == (
         datetime.now(pytz.timezone("America/Argentina/Buenos_Aires")).date() + timedelta(days=2)
     )
-    mock_wa.send_text.assert_called_once()
-    call_phone = mock_wa.send_text.call_args[0][0]
+    mock_wa.send_template.assert_called_once()
+    call_args = mock_wa.send_template.call_args.args
+    call_phone = call_args[0]
     assert call_phone == "5491112345678"
-    assert "Jane" in mock_wa.send_text.call_args.args[1]
+    assert call_args[1:] == (
+        "appointment_reminder",
+        "en",
+        ["Jane", "", "Thursday, 19 March 2026, 10:00"],
+    )
     mock_service.events().patch.assert_called_once()
 
 
@@ -149,7 +160,10 @@ async def test_send_reminders_skips_event_without_phone():
     config = {
         "client": {"timezone": "America/Argentina/Buenos_Aires"},
         "booking": {"calendar_id": "test@calendar"},
-        "reminders": {"message_template": "Reminder for {patient} with {consultant} at {time}."},
+        "reminders": {
+            "message_template": "Reminder for {patient} with {consultant} at {time}.",
+            "whatsapp_template": {"name": "appointment_reminder", "language_code": "en"},
+        },
     }
 
     mock_service = MagicMock()
@@ -160,11 +174,11 @@ async def test_send_reminders_skips_event_without_phone():
     }
 
     mock_wa = MagicMock()
-    mock_wa.send_text = AsyncMock()
+    mock_wa.send_template = AsyncMock()
 
     count = await send_reminders(config, mock_service, mock_wa)
     assert count == 0
-    mock_wa.send_text.assert_not_called()
+    mock_wa.send_template.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -172,7 +186,10 @@ async def test_send_reminders_skips_event_already_reminded_for_appointment_date(
     config = {
         "client": {"timezone": "America/Argentina/Buenos_Aires"},
         "booking": {"calendar_id": "test@calendar"},
-        "reminders": {"message_template": "Reminder for {patient} with {consultant}."},
+        "reminders": {
+            "message_template": "Reminder for {patient} with {consultant}.",
+            "whatsapp_template": {"name": "appointment_reminder", "language_code": "en"},
+        },
     }
     event = make_mock_event(
         "Initial evaluation - Patient: Jane",
@@ -185,12 +202,12 @@ async def test_send_reminders_skips_event_already_reminded_for_appointment_date(
     mock_service = MagicMock()
     mock_service.events().list().execute.return_value = {"items": [event]}
     mock_wa = MagicMock()
-    mock_wa.send_text = AsyncMock()
+    mock_wa.send_template = AsyncMock()
 
     count = await send_reminders(config, mock_service, mock_wa)
 
     assert count == 0
-    mock_wa.send_text.assert_not_awaited()
+    mock_wa.send_template.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -333,7 +350,10 @@ def _switch_off_setup():
     config = {
         "client": {"timezone": "America/Argentina/Buenos_Aires"},
         "booking": {"calendar_id": "test@calendar"},
-        "reminders": {"message_template": "Reminder for {patient} with {consultant} on {date} at {time}."},
+        "reminders": {
+            "message_template": "Reminder for {patient} with {consultant} on {date} at {time}.",
+            "whatsapp_template": {"name": "appointment_reminder", "language_code": "en"},
+        },
     }
     service = MagicMock()
     service.events().list().execute.return_value = {
@@ -346,7 +366,7 @@ def _switch_off_setup():
         ]
     }
     wa = MagicMock()
-    wa.send_text = AsyncMock()
+    wa.send_template = AsyncMock()
     return config, service, wa
 
 
@@ -359,7 +379,7 @@ async def test_send_reminders_skips_contact_switched_off():
 
     assert count == 0
     should_send.assert_awaited_once_with("whatsapp", "5491112345678")
-    wa.send_text.assert_not_called()
+    wa.send_template.assert_not_called()
     service.events().patch.assert_not_called()
 
 
@@ -370,4 +390,4 @@ async def test_send_reminders_sends_when_switch_on():
     count = await send_reminders(config, service, wa, should_send=AsyncMock(return_value=True))
 
     assert count == 1
-    wa.send_text.assert_called_once()
+    wa.send_template.assert_called_once()

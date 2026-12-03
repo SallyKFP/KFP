@@ -28,6 +28,33 @@ def validate_360dialog_webhook_signature(
     return hmac.compare_digest(expected, signature)
 
 
+def _template_payload(
+    to: str,
+    name: str,
+    language_code: str,
+    body_parameters: list[str],
+) -> dict:
+    return {
+        "messaging_product": "whatsapp",
+        "recipient_type": "individual",
+        "to": to,
+        "type": "template",
+        "template": {
+            "name": name,
+            "language": {"code": language_code},
+            "components": [
+                {
+                    "type": "body",
+                    "parameters": [
+                        {"type": "text", "text": parameter}
+                        for parameter in body_parameters
+                    ],
+                }
+            ],
+        },
+    }
+
+
 class WhatsAppClient:
     def __init__(self, phone_number_id: str, access_token: str):
         self._phone_number_id = phone_number_id
@@ -52,6 +79,28 @@ class WhatsAppClient:
             logger.error("WhatsApp send error %s: %s", resp.status_code, resp.text)
             resp.raise_for_status()
 
+    async def send_template(
+        self,
+        to: str,
+        name: str,
+        language_code: str,
+        body_parameters: list[str],
+    ) -> None:
+        to = normalize_phone(to)
+        url = f"{WA_API_BASE}/{self._phone_number_id}/messages"
+        response = await self._client.post(
+            url,
+            json=_template_payload(to, name, language_code, body_parameters),
+            headers=self._headers,
+        )
+        if not response.is_success:
+            logger.error(
+                "WhatsApp template send error %s: %s",
+                response.status_code,
+                response.text,
+            )
+            response.raise_for_status()
+
 
 class DialogClient:
     def __init__(self, api_key: str, messaging_api_url: str):
@@ -75,6 +124,27 @@ class DialogClient:
         )
         if not response.is_success:
             logger.error("360dialog send error %s: %s", response.status_code, response.text)
+            response.raise_for_status()
+
+    async def send_template(
+        self,
+        to: str,
+        name: str,
+        language_code: str,
+        body_parameters: list[str],
+    ) -> None:
+        to = normalize_phone(to)
+        response = await self._client.post(
+            self._messages_url,
+            json=_template_payload(to, name, language_code, body_parameters),
+            headers={"D360-API-KEY": self._api_key},
+        )
+        if not response.is_success:
+            logger.error(
+                "360dialog template send error %s: %s",
+                response.status_code,
+                response.text,
+            )
             response.raise_for_status()
 
 

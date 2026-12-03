@@ -14,7 +14,11 @@ from dotenv import load_dotenv
 
 from config.loader import load_config
 from core.ai import extract_booking_intent, get_ai_response, load_knowledge
-from core.handover import compose_handover_reply, handover_reason
+from core.handover import (
+    compose_handover_reply,
+    handover_reason,
+    is_consultation_booking_request,
+)
 from core.confirmation import (
     BOOKING_CONFIRMATION_INSTRUCTION,
     BOOKING_NOT_CONFIRMED,
@@ -1411,6 +1415,14 @@ async def _handle_update(
 
     intent, answer = extract_booking_intent(raw_answer)
     if intent and intent.get("intent") == "handover":
+        if (
+            config.get("modules", {}).get("booking")
+            and is_consultation_booking_request(user_text)
+            and answer
+        ):
+            history.add(str(user_id), "assistant", answer)
+            await _reply_to_message(client, token, chat_id, answer)
+            return
         reply = compose_handover_reply(answer)
         history.add(str(user_id), "assistant", reply)
         await _reply_to_message(client, token, chat_id, reply)

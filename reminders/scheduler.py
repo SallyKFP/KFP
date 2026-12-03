@@ -61,19 +61,21 @@ def extract_patient_name(event: dict) -> str | None:
     return legacy_name.strip() or None if separator else None
 
 
+def _reminder_date_time(event: dict) -> tuple[str, str]:
+    start_raw = event["start"].get("dateTime", "")
+    try:
+        dt = datetime.fromisoformat(start_raw)
+        return dt.strftime("%A, %d %B %Y"), dt.strftime("%H:%M")
+    except ValueError:
+        return start_raw, start_raw
+
+
 def format_reminder_message(
     template: str,
     event: dict,
     consultant_name: str = "",
 ) -> str:
-    start_raw = event["start"].get("dateTime", "")
-    try:
-        dt = datetime.fromisoformat(start_raw)
-        date_str = dt.strftime("%A, %d %B %Y")
-        time_str = dt.strftime("%H:%M")
-    except ValueError:
-        date_str = start_raw
-        time_str = start_raw
+    date_str, time_str = _reminder_date_time(event)
 
     summary = event.get("summary", "")
     service_name = summary.split(" - ")[0] if " - " in summary else summary
@@ -93,6 +95,21 @@ def format_reminder_message(
     if REMINDER_CONFIRMATION_INSTRUCTION not in message:
         message = f"{message.rstrip()}\n\n{REMINDER_CONFIRMATION_INSTRUCTION}"
     return message
+
+
+def format_reminder_template_parameters(
+    event: dict,
+    consultant_name: str = "",
+) -> list[str]:
+    date_str, time_str = _reminder_date_time(event)
+
+    patient_name = extract_patient_name(event)
+    if not patient_name:
+        raise ValueError(
+            f"Unable to determine patient name for event: {event.get('summary', '')}"
+        )
+
+    return [patient_name, consultant_name, f"{date_str}, {time_str}"]
 
 
 def _reminder_window(config: dict) -> tuple[datetime, datetime]:
@@ -140,7 +157,7 @@ async def send_reminders(config: dict, calendar_service, wa_client, should_send=
     """
     reminder_start, reminder_end = _reminder_window(config)
 
-    template = config["reminders"]["message_template"]
+    template = config["reminders"]["whatsapp_template"]
     sent = 0
 
     for calendar_id, consultant_name in _calendars(config):
@@ -174,8 +191,13 @@ async def send_reminders(config: dict, calendar_service, wa_client, should_send=
             if should_send is not None and not await should_send("whatsapp", phone):
                 logger.info("Reminder skipped: Sally is switched off for this contact")
                 continue
-            msg = format_reminder_message(template, event, consultant_name)
-            await wa_client.send_text(phone, msg)
+            parameters = format_reminder_template_parameters(event, consultant_name)
+            await wa_client.send_template(
+                phone,
+                template["name"],
+                template["language_code"],
+                parameters,
+            )
             _mark_reminder_sent(
                 calendar_service,
                 calendar_id,

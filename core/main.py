@@ -19,7 +19,11 @@ from starlette.middleware.sessions import SessionMiddleware
 from config.loader import load_config
 from core.ai import extract_booking_intent, get_ai_response, load_knowledge
 from core.contact_names import format_patient_parent_label
-from core.handover import compose_handover_reply, handover_reason
+from core.handover import (
+    compose_handover_reply,
+    handover_reason,
+    is_consultation_booking_request,
+)
 from core.dashboard_store import DashboardStore, normalize_phone
 from core.confirmation import (
     BOOKING_CONFIRMATION_INSTRUCTION,
@@ -1001,7 +1005,6 @@ async def receive_message(request: Request):
         raise HTTPException(status_code=403, detail="Invalid signature")
 
     data = await request.json()
-
     for entry in data.get("entry", []):
         for change in entry.get("changes", []):
             if change.get("field") != "smb_message_echoes":
@@ -1234,6 +1237,14 @@ async def _process_message(phone: str, user_text: str):
     intent, visible_response = extract_booking_intent(ai_response)
 
     if intent and intent.get("intent") == "handover":
+        if (
+            CONFIG.get("modules", {}).get("booking")
+            and is_consultation_booking_request(user_text)
+            and visible_response
+        ):
+            HISTORY.add(phone, "assistant", visible_response)
+            await WA.send_text(phone, visible_response)
+            return
         reply = compose_handover_reply(visible_response)
         HISTORY.add(phone, "assistant", reply)
         await WA.send_text(phone, reply)

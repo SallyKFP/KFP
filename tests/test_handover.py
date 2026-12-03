@@ -1,5 +1,10 @@
 from core.ai import extract_booking_intent
-from core.handover import HANDOVER_PLACEHOLDER, compose_handover_reply, handover_reason
+from core.handover import (
+    HANDOVER_PLACEHOLDER,
+    compose_handover_reply,
+    handover_reason,
+    is_consultation_booking_request,
+)
 
 
 def test_reply_keeps_answerable_part_then_placeholder():
@@ -23,6 +28,13 @@ def test_handover_intent_is_split_from_visible_text():
 def test_unknown_reason_falls_back_to_admin():
     assert handover_reason({"intent": "handover", "reason": "other"}) == "admin"
     assert handover_reason({"intent": "handover"}) == "admin"
+
+
+def test_named_consultation_request_is_not_a_request_to_speak_to_staff():
+    assert is_consultation_booking_request(
+        "We would like to consult Sarah and were wondering if you do house visits."
+    )
+    assert not is_consultation_booking_request("Can I speak to Sarah?")
 
 
 import pytest

@@ -824,6 +824,46 @@ async def test_booking_intent_requires_confirmation_prompt_and_explicit_reply(mo
 
 
 @pytest.mark.asyncio
+async def test_consultation_booking_request_does_not_handover_or_pause_sally(mocker):
+    from core.history import InMemoryHistory
+    from core.main import _process_message
+
+    history = InMemoryHistory()
+    mocker.patch("core.main.HISTORY", history)
+    mocker.patch("core.main.CONFIG", {"modules": {"booking": True}})
+    mocker.patch(
+        "core.main._handle_whatsapp_attendance_confirmation",
+        new_callable=mocker.AsyncMock,
+        return_value=False,
+    )
+    mocker.patch(
+        "core.main.get_ai_response",
+        return_value=(
+            "I can't assess your son's head-turning concern over chat. "
+            "Please share the details needed to book an appointment.\n"
+            '{"intent": "handover", "reason": "clinical"}'
+        ),
+    )
+    pause = mocker.patch(
+        "core.main._pause_for_handover",
+        new_callable=mocker.AsyncMock,
+    )
+    send = mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
+
+    await _process_message(
+        "6591234567",
+        "We would like to consult Sarah and were wondering if you do house visits.",
+    )
+
+    pause.assert_not_awaited()
+    send.assert_awaited_once_with(
+        "6591234567",
+        "I can't assess your son's head-turning concern over chat. "
+        "Please share the details needed to book an appointment.",
+    )
+
+
+@pytest.mark.asyncio
 async def test_whatsapp_availability_range_intent_returns_calendar_results(mocker):
     from core.main import _process_message
 

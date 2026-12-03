@@ -48,6 +48,32 @@ async def test_client_send_calls_api(httpx_mock):
 
 
 @pytest.mark.asyncio
+async def test_meta_client_sends_template_with_body_parameters(httpx_mock):
+    endpoint = "https://graph.facebook.com/v22.0/123/messages"
+    httpx_mock.add_response(url=endpoint, json={"messages": [{"id": "msg_id"}]})
+    client = WhatsAppClient(phone_number_id="123", access_token="token")
+
+    await client.send_template(
+        "6591234567",
+        "physio_appointment_reminder",
+        "en",
+        ["Jane", "Consultant Sarah", "Thursday, 19 March 2026, 10:00"],
+    )
+
+    request = httpx_mock.get_request()
+    payload = json.loads(request.content)
+    assert payload["type"] == "template"
+    assert payload["template"]["name"] == "physio_appointment_reminder"
+    assert payload["template"]["language"] == {"code": "en"}
+    parameters = payload["template"]["components"][0]["parameters"]
+    assert [parameter["text"] for parameter in parameters] == [
+        "Jane",
+        "Consultant Sarah",
+        "Thursday, 19 March 2026, 10:00",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_360dialog_client_sends_with_channel_api_key(httpx_mock):
     httpx_mock.add_response(
         url="https://waba-v2.360dialog.io/messages",
@@ -63,6 +89,32 @@ async def test_360dialog_client_sends_with_channel_api_key(httpx_mock):
     assert request.headers["D360-API-KEY"] == "channel-key"
     assert request.headers.get("Authorization") is None
     assert json.loads(request.content)["to"] == "6591234567"
+
+
+@pytest.mark.asyncio
+async def test_360dialog_client_sends_template(httpx_mock):
+    endpoint = "https://waba-v2.360dialog.io/messages"
+    httpx_mock.add_response(url=endpoint, json={"messages": [{"id": "msg_id"}]})
+    client = DialogClient("channel-key", "https://waba-v2.360dialog.io")
+
+    await client.send_template(
+        "6591234567",
+        "physio_appointment_reminder",
+        "en",
+        ["Jane", "Consultant Sarah", "Thursday, 19 March 2026, 10:00"],
+    )
+
+    request = httpx_mock.get_request()
+    payload = json.loads(request.content)
+    assert request.headers["D360-API-KEY"] == "channel-key"
+    assert payload["type"] == "template"
+    assert payload["template"]["name"] == "physio_appointment_reminder"
+    parameters = payload["template"]["components"][0]["parameters"]
+    assert [parameter["text"] for parameter in parameters] == [
+        "Jane",
+        "Consultant Sarah",
+        "Thursday, 19 March 2026, 10:00",
+    ]
 
 
 @pytest.mark.asyncio

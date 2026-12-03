@@ -40,6 +40,9 @@ payments:
   sandbox: true
 
 reminders:
+  whatsapp_template:
+    name: "physio_appointment_reminder"
+    language_code: "en"
   message_template: |
     Good day,
 

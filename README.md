@@ -204,7 +204,12 @@ client:
 modules:
   booking: true      # Enable appointment scheduling
   payments: false    # Enable Mercado Pago payments
-  reminders: true    # Enable 24h reminders
+  reminders: true    # Enable scheduled WhatsApp template reminders
+
+reminders:
+  whatsapp_template:
+    name: "physio_appointment_reminder"
+    language_code: "en"
 
 booking:
   business_hours:
@@ -224,6 +229,12 @@ booking:
 ```
 
 `client.opening_hours` is used to answer time-sensitive questions about booking right now. Keep it aligned with the opening hours in `knowledge/client.txt`; this reports regular hours only and does not confirm appointment availability.
+
+WhatsApp reminders use the approved template named in `reminders.whatsapp_template`.
+The template's three body variables are populated in order with the patient name,
+consultant name, and appointment date/time. Set `language_code` to the language
+code for that approved template (for example, `en` or `en_US`); it must match
+the template's configured language.
 
 ### knowledge/client.txt
 
