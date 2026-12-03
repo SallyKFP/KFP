@@ -404,6 +404,22 @@ def _public_values(detector, config: dict, knowledge: str) -> set[str]:
     return public
 
 
+def warm_privacy(config: dict, knowledge: str) -> None:
+    """Load and exercise local privacy engines before accepting patient messages.
+
+    Warm only public configuration and synthetic text. No Redis mapping, patient
+    history, external API, or periodic keepalive is needed. get_detector retains
+    the NLP model for this process; public_values caches this clinic's policy.
+    """
+    try:
+        detector = get_detector()
+        _public_values(detector, config, knowledge)
+        # Exercise the anonymizer too so its imports/operators are initialized.
+        _redact("Example", [(0, 7, "PERSON")], {}, {})
+    except Exception:
+        raise PrivacyError() from None
+
+
 def _answer_spans(text: str, previous: list[dict]) -> list[tuple[int, int, str]]:
     """Capture short answers to a specific name/DOB question without using the LLM."""
     if not previous or previous[-1]["role"] != "assistant":

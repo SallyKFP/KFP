@@ -20,6 +20,19 @@ from core.telegram import (
 from modules.booking.consultants import allocate_consultant, consultant_slot_is_reserved
 
 
+@pytest.mark.asyncio
+async def test_telegram_warmup_failure_prevents_polling(mocker):
+    from core.privacy import PrivacyError
+
+    mocker.patch("core.telegram.load_config", return_value={})
+    mocker.patch("core.telegram.load_knowledge", return_value="")
+    mocker.patch("core.telegram.warm_privacy", side_effect=PrivacyError())
+    request = mocker.patch("core.telegram._telegram_request", new_callable=AsyncMock)
+    with pytest.raises(PrivacyError):
+        await telegram.run_bot("test-token", {123})
+    request.assert_not_awaited()
+
+
 @pytest.fixture(autouse=True)
 def isolate_calendar_search(monkeypatch):
     monkeypatch.setattr("core.telegram._find_telegram_events", lambda _config, _chat_id: [])

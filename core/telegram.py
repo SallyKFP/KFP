@@ -26,7 +26,7 @@ from core.confirmation import (
 )
 from core.dashboard_store import DashboardStore, normalize_phone
 from core.history import get_history
-from core.privacy import PRIVACY_UNAVAILABLE, PrivacyError, remember_calendar_events
+from core.privacy import PRIVACY_UNAVAILABLE, PrivacyError, remember_calendar_events, warm_privacy
 from core.patient_dates import validate_patient_dob
 from core.pending_booking import (
     PENDING_BOOKINGS,
@@ -1652,6 +1652,8 @@ async def _telegram_reminder_schedule(token: str, config: dict):
 async def run_bot(token: str, allowed_user_ids: set[int]) -> None:
     config = load_config()
     knowledge = load_knowledge()
+    await asyncio.to_thread(warm_privacy, config, knowledge)
+    logger.info("Privacy engine ready")
     history = get_history(channel="telegram", config=config, knowledge=knowledge)
     offset = None
     conflicts = 0

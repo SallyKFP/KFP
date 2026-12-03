@@ -240,6 +240,33 @@ def test_calendar_names_are_redacted_without_relying_on_ner(monkeypatch):
     assert "Rrr Ddd" not in result.messages[0]["content"]
 
 
+def test_warmup_prepares_real_engines_and_first_message_only_analyzes_its_own_text(mocker, isolated_store):
+    config = {"client": {"name": "Warmup Clinic"}, "modules": {}}
+    knowledge = "Public clinic hours are Monday to Friday."
+    privacy.warm_privacy(config, knowledge)
+    detector = privacy.get_detector()
+    analyze = mocker.spy(detector.analyzer, "analyze")
+    # A repeated startup reuses the cached model and public policy.
+    privacy.warm_privacy(config, knowledge)
+    analyze.assert_not_called()
+    assert isolated_store.memory == {}
+    text = "Patient: Lim Kai En"
+    safe = privacy.sanitize_message(text, role="user", scope="warmup:test", previous=[],
+                                    config=config, knowledge=knowledge)
+    analyze.assert_called_once()
+    assert analyze.call_args.kwargs["text"] == text
+    assert "Lim Kai En" not in safe
+    assert privacy.get_detector() is detector
+
+
+def test_warmup_failure_has_no_sensitive_exception_details(monkeypatch):
+    monkeypatch.setattr(privacy, "get_detector", MagicMock(side_effect=RuntimeError("sensitive details")))
+    with pytest.raises(privacy.PrivacyError) as failure:
+        privacy.warm_privacy({}, "")
+    assert str(failure.value) == "Privacy processing unavailable"
+    assert failure.value.__cause__ is None
+
+
 def test_current_time_in_system_prompt_remains_readable():
     result = prepare("Hello", system="Current local time: Thursday, 2030-01-03 09:12 AM (Asia/Singapore).")
     assert "2030-01-03 09:12 AM" in result.system

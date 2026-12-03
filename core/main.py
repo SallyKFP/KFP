@@ -31,7 +31,7 @@ from core.confirmation import (
     is_short_acknowledgement,
 )
 from core.history import get_history
-from core.privacy import PRIVACY_UNAVAILABLE, PrivacyError, remember_calendar_events
+from core.privacy import PRIVACY_UNAVAILABLE, PrivacyError, remember_calendar_events, warm_privacy
 from core.patient_dates import validate_patient_dob
 from core.pending_booking import (
     PENDING_BOOKINGS,
@@ -395,6 +395,8 @@ async def lifespan(app: FastAPI):
     reminder_task = None
     global _dashboard_store
     _dashboard_store = None
+    await asyncio.to_thread(warm_privacy, CONFIG, KNOWLEDGE)
+    logger.info("Privacy engine ready")
     database_url = os.environ.get("DATABASE_URL")
     if database_url:
         _dashboard_store = DashboardStore(database_url)

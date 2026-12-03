@@ -290,6 +290,12 @@ Install `requirements.txt` to install both Presidio packages and the pinned loca
 spaCy model. `PRESIDIO_SPACY_MODEL` defaults to `en_core_web_sm`; other models must
 be installed before selecting them. There are no remote recognizers or runtime
 model downloads. The model increases deployment image size and memory use.
+The WhatsApp app and sandbox warm the detector, public-knowledge cache, and
+anonymizer during FastAPI startup, before serving requests. The Telegram chat
+runner does the same before polling. If warmup fails, startup fails instead of
+accepting chats with an unavailable privacy engine. The cached detector remains
+in process memory and is reused; no periodic warmup task is needed. Each worker
+has its own model copy, so additional workers increase memory consumption.
 
 Detection combines NER, Singapore phone/NRIC patterns, romanized-name patterns,
 labelled names/DOBs/addresses, answers to specific name questions, known-value
