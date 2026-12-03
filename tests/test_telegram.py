@@ -453,6 +453,10 @@ async def test_telegram_yes_confirms_appointment_from_recent_reminder(monkeypatc
     )
 
     assert response and "Attendance is confirmed" in response
+    assert "maximum of two adults" in response
+    assert "runs on time" in response
+    assert "10 minutes early" in response
+    assert "5 minutes early" in response
     calendar.mark_event_attendance_confirmed.assert_called_once_with("appointment-1")
     reply.assert_awaited_once()
 

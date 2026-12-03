@@ -1009,7 +1009,12 @@ async def test_whatsapp_yes_confirms_appointment_from_recent_reminder(mocker):
 
     assert handled
     calendar.mark_event_attendance_confirmed.assert_called_once_with("appointment-1")
-    assert "Attendance is confirmed" in send.call_args.args[1]
+    response = send.call_args.args[1]
+    assert "Attendance is confirmed" in response
+    assert "maximum of two adults" in response
+    assert "runs on time" in response
+    assert "10 minutes early" in response
+    assert "5 minutes early" in response
 
 
 @pytest.mark.asyncio

@@ -17,7 +17,12 @@ from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 from starlette.middleware.sessions import SessionMiddleware
 
 from config.loader import load_config
-from core.ai import extract_booking_intent, get_ai_response, load_knowledge
+from core.ai import (
+    attendance_confirmation_details,
+    extract_booking_intent,
+    get_ai_response,
+    load_knowledge,
+)
 from core.contact_names import format_patient_parent_label
 from core.handover import (
     compose_handover_reply,
@@ -1471,6 +1476,9 @@ async def _handle_whatsapp_attendance_confirmation(phone: str, user_text: str) -
             f"Thank you. Attendance is confirmed for {event.get('patient_name') or 'the patient'} "
             f"on {event.get('date')} at {event.get('time')}."
         )
+        details = attendance_confirmation_details(KNOWLEDGE)
+        if details:
+            response = f"{response}\n\n{details}"
 
     HISTORY.add(phone, "assistant", response)
     await WA.send_text(phone, response)

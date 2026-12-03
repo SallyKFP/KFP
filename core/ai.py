@@ -149,6 +149,14 @@ def _get_faq_answer(knowledge: str, faq_id: str) -> str | None:
     return answer_match.group(1).strip() if answer_match else None
 
 
+def attendance_confirmation_details(knowledge: str) -> str:
+    answers = (
+        _get_faq_answer(knowledge, "accompanying_adults"),
+        _get_faq_answer(knowledge, "appointment_punctuality"),
+    )
+    return "\n\n".join(answer for answer in answers if answer)
+
+
 def _fee_question_answer(user_message: str, knowledge: str) -> str | None:
     if not _FEE_QUESTION_WORDS.search(user_message):
         return None

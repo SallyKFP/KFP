@@ -13,7 +13,12 @@ import pytz
 from dotenv import load_dotenv
 
 from config.loader import load_config
-from core.ai import extract_booking_intent, get_ai_response, load_knowledge
+from core.ai import (
+    attendance_confirmation_details,
+    extract_booking_intent,
+    get_ai_response,
+    load_knowledge,
+)
 from core.handover import (
     compose_handover_reply,
     handover_reason,
@@ -326,6 +331,7 @@ async def _handle_telegram_attendance_confirmation(
     chat_id: int,
     config: dict,
     user_text: str,
+    knowledge: str | None = None,
 ) -> str | None:
     if not is_exact_reply(user_text, "YES") and not config.get("modules", {}).get("booking"):
         return None
@@ -381,6 +387,11 @@ async def _handle_telegram_attendance_confirmation(
             f"Thank you. Attendance is confirmed for {event.get('patient_name') or 'the patient'} "
             f"on {event.get('date')} at {event.get('time')}."
         )
+        details = attendance_confirmation_details(
+            knowledge if knowledge is not None else load_knowledge()
+        )
+        if details:
+            response = f"{response}\n\n{details}"
     await _reply_to_message(client, token, chat_id, response)
     return response
 
@@ -1388,6 +1399,7 @@ async def _handle_update(
             chat_id,
             config,
             user_text,
+            knowledge,
         )
     if attendance_response is not None:
         history.add(str(user_id), "assistant", attendance_response)

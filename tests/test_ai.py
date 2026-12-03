@@ -1281,6 +1281,24 @@ def test_appointment_faq_uses_multiline_point_form():
     assert "\n- The referring person's name, or confirm that there is no referral" in answer
 
 
+def test_attendance_confirmation_details_come_from_appointment_faqs():
+    from core.ai import attendance_confirmation_details
+
+    knowledge = (
+        "FAQ ID: accompanying_adults\n"
+        "ANSWER: No more than two adults may accompany each patient.\n"
+        "HUMAN REVIEW REQUIRED: NO\n"
+        "FAQ ID: appointment_punctuality\n"
+        "ANSWER: Please arrive on time for your appointment.\n"
+        "HUMAN REVIEW REQUIRED: NO\n"
+    )
+
+    assert attendance_confirmation_details(knowledge) == (
+        "No more than two adults may accompany each patient.\n\n"
+        "Please arrive on time for your appointment."
+    )
+
+
 def test_build_system_prompt_adds_greeting_only_for_first_response():
     config = {"client": {"name": "Kids Focus Physiotherapy"}, "modules": {}}
 
