@@ -94,11 +94,7 @@ class WhatsAppClient:
             headers=self._headers,
         )
         if not response.is_success:
-            logger.error(
-                "WhatsApp template send error %s: %s",
-                response.status_code,
-                response.text,
-            )
+            logger.error("WhatsApp template delivery failed")
             response.raise_for_status()
 
 
@@ -140,11 +136,7 @@ class DialogClient:
             headers={"D360-API-KEY": self._api_key},
         )
         if not response.is_success:
-            logger.error(
-                "360dialog template send error %s: %s",
-                response.status_code,
-                response.text,
-            )
+            logger.error("360dialog template delivery failed")
             response.raise_for_status()
 
 
