@@ -485,7 +485,7 @@ async def test_private_message_from_unapproved_user_logs_allowlist_reason(caplog
             knowledge="",
         )
 
-    assert "not in the configured allowlist (2 IDs loaded)" in caplog.text
+    assert "not in the configured allowlist" in caplog.text
 
 
 @pytest.mark.asyncio

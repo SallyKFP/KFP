@@ -49,7 +49,7 @@ class WhatsAppClient:
         }
         resp = await self._client.post(url, json=payload, headers=self._headers)
         if not resp.is_success:
-            logger.error("WhatsApp send error %s: %s", resp.status_code, resp.text)
+            logger.error('WhatsApp message delivery failed')
             resp.raise_for_status()
 
 
@@ -74,7 +74,7 @@ class DialogClient:
             headers={"D360-API-KEY": self._api_key},
         )
         if not response.is_success:
-            logger.error("360dialog send error %s: %s", response.status_code, response.text)
+            logger.error('360dialog message delivery failed')
             response.raise_for_status()
 
 

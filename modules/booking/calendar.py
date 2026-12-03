@@ -337,6 +337,8 @@ class CalendarClient:
                     "start_datetime": start,
                     "summary": event.get("summary", ""),
                     "patient_name": self._event_patient_name(event),
+                    "parent_name": self._event_field(event, "Parent/guardian"),
+                    "referral_name": self._event_field(event, "Referring doctor"),
                     "booking_phone": self._event_field(event, "Booking contact phone"),
                     "date": date_str,
                     "time": start[11:16] if start else "",
@@ -382,6 +384,8 @@ class CalendarClient:
                 "start_datetime": start,
                 "summary": event.get("summary", ""),
                 "patient_name": self._event_patient_name(event),
+                "parent_name": self._event_field(event, "Parent/guardian"),
+                "referral_name": self._event_field(event, "Referring doctor"),
                 "booking_phone": self._event_field(event, "Booking contact phone"),
                 "date": date_str,
                 "time": start[11:16] if start else "",
@@ -507,11 +511,7 @@ class CalendarClient:
                         and label.strip().casefold() == "patient"
                         and value.strip().casefold() == target_name
                     ):
-                        logger.info(
-                            "Found an upcoming patient appointment in calendar %s (event %s)",
-                            self._calendar_id,
-                            event.get("id", "unknown"),
-                        )
+                        logger.info('Matching upcoming appointment found')
                         return True
 
                 summary = event.get("summary", "")
@@ -527,11 +527,7 @@ class CalendarClient:
                     and parent_separator
                     and patient_name_in_summary.strip().casefold() == target_name
                 ):
-                    logger.info(
-                        "Found an upcoming patient appointment in calendar %s (event %s)",
-                        self._calendar_id,
-                        event.get("id", "unknown"),
-                    )
+                    logger.info('Matching upcoming appointment found')
                     return True
 
             page_token = result.get("nextPageToken")

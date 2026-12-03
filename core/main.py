@@ -31,6 +31,7 @@ from core.confirmation import (
     is_short_acknowledgement,
 )
 from core.history import get_history
+from core.privacy import PRIVACY_UNAVAILABLE, PrivacyError, remember_calendar_events
 from core.patient_dates import validate_patient_dob
 from core.pending_booking import (
     PENDING_BOOKINGS,
@@ -81,7 +82,7 @@ def _consultant_assignment_key(phone: str, intent: dict) -> tuple[str, str, str,
 
 CONFIG = load_config()
 KNOWLEDGE = load_knowledge()
-HISTORY = get_history()
+HISTORY = get_history(config=CONFIG, knowledge=KNOWLEDGE)
 
 _dashboard_store: DashboardStore | None = None
 
@@ -343,6 +344,7 @@ def _find_upcoming_events_by_phone(phone: str) -> list[dict]:
             for event in matching:
                 event["consultant"] = consultant_name
         events.extend(matching)
+    remember_calendar_events(f"whatsapp:{phone}", events)
     return sorted(events, key=lambda event: event.get("start_datetime", ""))
 
 
@@ -369,8 +371,7 @@ def _find_service(service_name: str) -> dict | None:
     if matches:
         # Return the service with the longest name (most specific match)
         return max(matches, key=lambda s: len(s["name"]))
-    logger.warning("Service not found: '%s'. Available: %s", service_name,
-                   [s["name"] for s in services])
+    logger.warning('Requested service not found')
     return None
 
 
@@ -385,8 +386,7 @@ def _find_location(location_name: str) -> dict | None:
         loc_lower = loc["name"].lower()
         if name in loc_lower or loc_lower in name:
             return loc
-    logger.warning("Location not found: '%s'. Available: %s", location_name,
-                   [loc["name"] for loc in locations])
+    logger.warning('Requested location not found')
     return None
 
 
@@ -402,7 +402,7 @@ async def lifespan(app: FastAPI):
     if CONFIG.get("modules", {}).get("reminders"):
         reminder_task = asyncio.create_task(_run_daily_reminders())
         timezone = CONFIG.get("client", {}).get("timezone", "Asia/Singapore")
-        logger.info("WhatsApp reminders scheduled for 09:00 %s", timezone)
+        logger.info('WhatsApp daily reminders scheduled')
     try:
         yield
     finally:
@@ -424,7 +424,7 @@ async def _sally_should_reply(phone: str, contact_label: str | None = None) -> b
             _dashboard_store.register_contact, "whatsapp", phone, contact_label
         )
     except Exception:
-        logger.exception("Could not read dashboard switches; Sally will reply")
+        logger.error('Could not read dashboard switches; Sally will reply')
         return True
 
 
@@ -435,11 +435,7 @@ async def _save_confirmed_contact_label(
 ) -> None:
     label = format_patient_parent_label(patient_name, parent_name)
     if _dashboard_store is None:
-        logger.error(
-            "Appointment created for %s, but its canonical contact label was not saved: "
-            "dashboard storage is unavailable",
-            phone,
-        )
+        logger.error('Appointment created; contact label not saved because storage is unavailable')
         return
     try:
         saved = await asyncio.to_thread(
@@ -449,16 +445,10 @@ async def _save_confirmed_contact_label(
             label,
         )
     except Exception:
-        logger.exception(
-            "Appointment created for %s, but saving its canonical contact label failed",
-            phone,
-        )
+        logger.error('Appointment created; contact label save failed')
         return
     if not saved:
-        logger.error(
-            "Appointment created for %s, but no dashboard contact exists to save its canonical label",
-            phone,
-        )
+        logger.error('Appointment created; contact label not saved because contact is missing')
 
 
 def _booking_intent_fallback(history: list[dict]) -> str:
@@ -485,7 +475,7 @@ async def _reminder_allowed(channel: str, contact_id: str) -> bool:
     try:
         return await asyncio.to_thread(_dashboard_store.is_contact_enabled, channel, contact_id)
     except Exception:
-        logger.exception("Could not read dashboard switches; reminder not sent")
+        logger.error('Could not read dashboard switches; reminder not sent')
         return False
 
 
@@ -496,7 +486,7 @@ async def _pause_for_handover(channel: str, contact_id: str, reason: str) -> Non
     try:
         await asyncio.to_thread(_dashboard_store.pause_for_handover, channel, contact_id, reason)
     except Exception:
-        logger.exception("Could not pause chat for staff handover")
+        logger.error('Could not pause chat for staff handover')
 
 
 async def _send_scheduled_reminders() -> dict:
@@ -512,7 +502,7 @@ async def _send_scheduled_reminders() -> dict:
 
     sent = await send_reminders(CONFIG, calendar_service, WA, should_send=_reminder_allowed)
     result = {"sent": sent}
-    logger.info("WhatsApp reminders complete: %s", result)
+    logger.info('WhatsApp reminder run complete')
     return result
 
 
@@ -675,7 +665,7 @@ async def dashboard_preview(request: Request):
             global_enabled = await asyncio.to_thread(_dashboard_store.get_global_enabled)
             contacts = await asyncio.to_thread(_dashboard_store.list_contacts)
         except Exception:
-            logger.exception("Could not load dashboard switches")
+            logger.error('Could not load dashboard switches')
             return _dashboard_html_response("Could not load the switches. Please retry.", 503)
         global_html = _switch_row_html("All chats", "", csrf, global_enabled, "global", "", "")
         new_contacts_html = _switch_row_html(
@@ -1033,7 +1023,7 @@ async def receive_message(request: Request):
                 try:
                     await asyncio.to_thread(_dashboard_store.pause_for_whatsapp_echo, phone, message_id)
                 except Exception:
-                    logger.exception("Could not save pause for message echo")
+                    logger.error('Could not save pause for message echo')
                     raise HTTPException(status_code=503, detail="Could not save chat pause.")
 
     try:
@@ -1062,7 +1052,7 @@ async def receive_message(request: Request):
             contact_label = str(profile.get("name", "")).strip() or None
             break
     if not await _sally_should_reply(phone, contact_label):
-        logger.info("Message from %s left for a consultant (Sally is switched off)", phone)
+        logger.info('Message left for staff because Sally is switched off')
         return Response(status_code=200)
 
     try:
@@ -1077,13 +1067,20 @@ async def receive_message(request: Request):
 
     # Prevent concurrent processing for the same phone number
     if not _acquire_message_lock(phone):
-        logger.info("Message from %s skipped (already processing)", phone)
+        logger.info('Message queued in history while another request is processing')
         # Still add to history so the next response has context
-        HISTORY.add(phone, "user", user_text)
+        try:
+            HISTORY.add(phone, "user", user_text)
+        except PrivacyError:
+            logger.error("Queued message not retained: privacy processing unavailable")
+            await WA.send_text(phone, PRIVACY_UNAVAILABLE)
         return Response(status_code=200)
 
     try:
         await _process_message(phone, user_text)
+    except PrivacyError:
+        logger.error("Message processing blocked: private history unavailable")
+        await WA.send_text(phone, PRIVACY_UNAVAILABLE)
     finally:
         _release_message_lock(phone)
 
@@ -1094,7 +1091,7 @@ async def _process_message(phone: str, user_text: str):
     """Process a single message with lock already held."""
     # Get conversation history
     history = HISTORY.get(phone)
-    HISTORY.add(phone, "user", user_text)
+    sanitized_user_message = HISTORY.add(phone, "user", user_text)
 
     key = f"whatsapp:{phone}"
     pending = PENDING_BOOKINGS.get(key)
@@ -1223,11 +1220,12 @@ async def _process_message(phone: str, user_text: str):
             events = _find_upcoming_events_by_phone(phone)
             if len(events) == 1:
                 _save_pending_modification(phone, events[0])
-                logger.info("Proactive modification state saved for %s", phone)
+                logger.info('Pending appointment modification saved')
 
     # Get AI response
     ai_response = get_ai_response(
         user_text, history, CONFIG, KNOWLEDGE, whatsapp_phone=phone,
+        sanitized_user_message=sanitized_user_message,
     )
 
     # Check for intent
@@ -1252,7 +1250,7 @@ async def _process_message(phone: str, user_text: str):
                     or _modification_requires_mc(phone, modification)
                 )
             except (TypeError, ValueError):
-                logger.exception("Could not verify rescheduling window for phone %s", phone)
+                logger.error('Rescheduling window verification failed')
                 response = "I couldn't verify the rescheduling window. Please contact the clinic directly."
                 HISTORY.add(phone, "assistant", response)
                 await WA.send_text(phone, response)
@@ -1332,7 +1330,7 @@ async def _process_message(phone: str, user_text: str):
         except ValueError as exc:
             response = str(exc)
         except Exception:
-            logger.exception("WhatsApp calendar availability check failed")
+            logger.error('WhatsApp calendar availability check failed')
             response = (
                 "I couldn't check the calendar just now. The time is not confirmed as available; "
                 "please try again shortly."
@@ -1363,7 +1361,7 @@ async def _process_message(phone: str, user_text: str):
         except ValueError as exc:
             response = str(exc)
         except Exception:
-            logger.exception("WhatsApp availability range check failed")
+            logger.error('WhatsApp availability range check failed')
             response = "I couldn't check availability just now. Please try again shortly."
         HISTORY.add(phone, "assistant", response)
         await WA.send_text(phone, response)
@@ -1371,7 +1369,7 @@ async def _process_message(phone: str, user_text: str):
 
     if intent and CONFIG.get("modules", {}).get("booking"):
         intent_type = intent.get("intent", "")
-        logger.info("Intent detected: %s", intent)
+        logger.info('Conversation action detected')
 
         if intent_type == "booking_confirmed":
             await _handle_booking_intent(phone, intent, visible_response)
@@ -1420,7 +1418,7 @@ async def _handle_whatsapp_attendance_confirmation(phone: str, user_text: str) -
             and event.get("attendance_confirmed_for") != event.get("reminder_sent_for")
         ]
     except Exception:
-        logger.exception("Could not check pending WhatsApp reminders")
+        logger.error('Could not check pending WhatsApp reminders')
         response = (
             "I couldn't check your appointment reminders just now. "
             "Attendance hasn't been confirmed; please try again later."
@@ -1491,7 +1489,7 @@ async def _handle_booking_intent(
         try:
             needs_mc = _modification_requires_mc(phone, pending_mod)
         except (TypeError, ValueError):
-            logger.exception("Could not verify rescheduling window for phone %s", phone)
+            logger.error('Rescheduling window verification failed')
             response = "I couldn't verify the rescheduling window. Please contact the clinic directly."
             HISTORY.add(phone, "assistant", response)
             await WA.send_text(phone, response)
@@ -1531,7 +1529,7 @@ async def _handle_booking_intent(
         else:
             cal = _get_calendar_client()
     except ValueError as exc:
-        logger.warning("Unable to select booking calendar: %s", exc)
+        logger.warning('Booking calendar selection failed')
         error_msg = "Our administrative team will assist you with this booking."
         HISTORY.add(phone, "assistant", error_msg)
         await WA.send_text(phone, error_msg)
@@ -1570,7 +1568,7 @@ async def _handle_booking_intent(
     location = _find_location(intent.get("location", ""))
 
     if not service or not location:
-        logger.error("Service or location not found. service='%s' location='%s'", intent.get('service'), intent.get('location'))
+        logger.error('Requested service or location not found')
         error_msg = "There was a problem processing your booking. Please contact us directly."
         HISTORY.add(phone, "assistant", error_msg)
         await WA.send_text(phone, error_msg)
@@ -1624,7 +1622,7 @@ async def _handle_booking_intent(
         booking_date = date.fromisoformat(intent["date"])
         booking_time = dt_time.fromisoformat(intent["time"])
     except (ValueError, KeyError) as e:
-        logger.warning("Invalid date/time in intent: %s", e)
+        logger.warning('Booking date or time invalid')
         error_msg = "There was a problem with your booking date. Could you try again?"
         HISTORY.add(phone, "assistant", error_msg)
         await WA.send_text(phone, error_msg)
@@ -1648,7 +1646,7 @@ async def _handle_booking_intent(
             CONFIG["client"].get("timezone", "UTC"),
         )
     except ValueError as e:
-        logger.info("Booking slot rejected: %s", e)
+        logger.info('Booking slot rejected')
         error_msg = "Could you share another preferred date and time?"
         HISTORY.add(phone, "assistant", error_msg)
         await WA.send_text(phone, error_msg)
@@ -1723,7 +1721,7 @@ async def _handle_booking_intent(
                     pending_consultant = pending_mod.get("consultant")
                     if pending_consultant:
                         cal = _get_calendar_client(pending_consultant)
-                logger.info("Modification detected from conversation context for phone %s", phone)
+                logger.info('Appointment modification detected from conversation')
 
     if pending_mod and pending_mod.get("date", "").startswith("Saturday"):
         _delete_pending_modification(phone)
@@ -1779,11 +1777,9 @@ async def _handle_booking_intent(
                 if old_calendar is None:
                     raise RuntimeError("The previous appointment calendar is unavailable.")
                 old_calendar.delete_event(pending_mod["id"])
-                logger.info("Old event deleted for modification: %s", pending_mod["id"])
+                logger.info('Previous appointment removed after rescheduling')
             except Exception:
-                logger.exception(
-                    "New WhatsApp appointment was created but the old appointment could not be removed"
-                )
+                logger.error('New WhatsApp appointment was created but the old appointment could not be removed')
                 modification_note = (
                     " The new appointment is booked, but the previous appointment "
                     "could not be removed. Please contact the clinic to remove the duplicate."
@@ -1828,7 +1824,7 @@ async def _handle_payment_flow(
             external_reference=phone,
         )
     except Exception as e:
-        logger.error("MP preference creation failed: %s", e)
+        logger.error('Payment link creation failed')
         cal.release_slot(slot.date, slot.start_time)
         await WA.send_text(phone, "There was an error generating the payment link. Please try again.")
         return
@@ -1940,9 +1936,7 @@ async def payment_webhook(request: Request):
                         raise RuntimeError("The previous appointment calendar is unavailable.")
                     old_calendar.delete_event(pending_modification["id"])
                 except Exception:
-                    logger.exception(
-                        "Paid replacement appointment was created but the old appointment could not be removed"
-                    )
+                    logger.error('Paid replacement appointment was created but the old appointment could not be removed')
                     modification_note = (
                         " The new appointment is booked, but the previous appointment "
                         "could not be removed. Please contact the clinic to remove the duplicate."
@@ -1982,7 +1976,7 @@ async def _handle_appointment_lookup(phone: str):
     try:
         events = await asyncio.to_thread(_find_upcoming_events_by_phone, phone)
     except Exception:
-        logger.exception("WhatsApp appointment lookup failed")
+        logger.error('WhatsApp appointment lookup failed')
         response = "I couldn't look up your appointment just now. Please try again shortly."
         HISTORY.add(phone, "assistant", response)
         await WA.send_text(phone, response)
@@ -2091,9 +2085,9 @@ async def _handle_cancellation_confirmed(phone: str, intent: dict, visible_respo
             "To rebook, start a new booking and provide all booking details again; "
             "I will show the complete details for you to confirm."
         )
-        logger.info("Event cancelled: %s for phone %s", event["id"], phone)
+        logger.info('Appointment cancelled')
     except Exception as e:
-        logger.error("Failed to cancel event: %s", e)
+        logger.error('Appointment cancellation failed')
         msg = "There was a problem cancelling the appointment. Please contact us directly."
 
     HISTORY.add(phone, "assistant", msg)
@@ -2128,7 +2122,7 @@ async def _start_modification_for_event(
     try:
         needs_mc = not valid_mc_confirmed and _modification_requires_mc(phone, event)
     except (TypeError, ValueError):
-        logger.exception("Could not verify rescheduling window for phone %s", phone)
+        logger.error('Rescheduling window verification failed')
         msg = "I couldn't verify the rescheduling window. Please contact the clinic directly."
         HISTORY.add(phone, "assistant", msg)
         await WA.send_text(phone, msg)

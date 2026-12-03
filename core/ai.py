@@ -8,6 +8,8 @@ from pathlib import Path
 import anthropic
 import pytz
 
+from core.privacy import BirthDateClarification, PRIVACY_UNAVAILABLE, PrivacyError, SanitizedText, prepare_request
+
 logger = logging.getLogger(__name__)
 
 MODEL = "claude-haiku-5-5"
@@ -126,7 +128,7 @@ def load_knowledge(path: str = "knowledge/client.txt") -> str:
     try:
         return Path(path).read_text(encoding="utf-8")
     except FileNotFoundError:
-        logger.warning("Knowledge file not found: %s", path)
+        logger.warning('Knowledge file not found')
         return ""
 
 
@@ -855,8 +857,8 @@ def build_system_prompt(
     modules = config.get("modules", {})
     booking_enabled = bool(modules.get("booking"))
     booking_phone_instruction = (
-        f"For a new booking, ask whether the parent confirms this WhatsApp number "
-        f"+{whatsapp_phone.lstrip('+')} as the booking contact number, or would like "
+        "For a new booking, ask whether the parent confirms the number they are "
+        "messaging from as the booking contact number, or would like "
         "to provide another number. Do not use the WhatsApp number without explicit "
         "confirmation. If another number is provided, use that number. If this number "
         "was already explicitly confirmed in the conversation, retain it without asking again."
@@ -1204,6 +1206,8 @@ def get_ai_response(
     *,
     telegram_live_availability: bool = False,
     whatsapp_phone: str | None = None,
+    privacy_scope: str | None = None,
+    sanitized_user_message: SanitizedText | None = None,
 ) -> str:
     booking_enabled = bool(config.get("modules", {}).get("booking"))
     is_multi_part_query = _is_multi_part_query(user_message)
@@ -1314,12 +1318,22 @@ def get_ai_response(
         telegram_live_availability=telegram_live_availability,
         whatsapp_phone=whatsapp_phone,
     )
-    messages = history + [{"role": "user", "content": user_message}]
+    current = sanitized_user_message if isinstance(sanitized_user_message, SanitizedText) else user_message
+    messages = history + [{"role": "user", "content": current}]
+    try:
+        prepared = prepare_request(
+            system_prompt, messages,
+            scope=privacy_scope or (f"whatsapp:{whatsapp_phone}" if whatsapp_phone else None),
+            config=config, knowledge=knowledge, sender_phone=whatsapp_phone,
+        )
+    except PrivacyError:
+        logger.error("Anthropic request blocked: privacy processing unavailable")
+        return PRIVACY_UNAVAILABLE
     resp = get_client().messages.create(
         model=MODEL,
         max_tokens=MAX_TOKENS,
-        system=system_prompt,
-        messages=messages,
+        system=prepared.system,
+        messages=prepared.messages,
     )
     answer = next(
         (
@@ -1329,6 +1343,13 @@ def get_ai_response(
         ),
         "",
     ).strip()
+    try:
+        answer = prepared.restore(answer)
+    except BirthDateClarification:
+        return BirthDateClarification.response
+    except (PrivacyError, ValueError):
+        logger.error("Model reply rejected: invalid privacy references")
+        return PRIVACY_UNAVAILABLE
     if not answer or answer.casefold() in {"null", "none"}:
         logger.warning("Model returned an empty/null response; using a safe fallback")
         return _safe_fallback_answer(

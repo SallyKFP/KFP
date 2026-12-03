@@ -60,7 +60,7 @@ async def test_daily_scheduler_logs_failure_and_runs_again(monkeypatch, caplog):
     with pytest.raises(asyncio.CancelledError):
         await scheduler.run_daily_reminders("Asia/Singapore", "Telegram", send)
     assert send.await_count == 2
-    assert "Telegram scheduled reminder run failed" in caplog.text
+    assert "Scheduled reminder run failed" in caplog.text
 
 
 def test_extract_phone_from_description():
