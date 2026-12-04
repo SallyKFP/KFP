@@ -2020,3 +2020,45 @@ async def test_rescheduling_handoff_clears_pending_state_and_asks_patient_to_con
     delete_cancellation.assert_called_once_with("6591234567")
     assert "administrative team can assist" in mock_send.call_args.args[1]
     assert "Please contact the clinic directly" in mock_send.call_args.args[1]
+
+
+def test_provider_retry_of_the_same_message_is_processed_once(mocker, monkeypatch):
+    monkeypatch.setattr("core.main.validate_webhook_signature", lambda *args: True)
+    monkeypatch.setattr("core.main._sally_should_reply", mocker.AsyncMock(return_value=True))
+    process = mocker.AsyncMock(return_value=None)
+    monkeypatch.setattr("core.main._process_message", process)
+
+    first = client.post("/webhook", content=_whatsapp_text_body())
+    retry = client.post("/webhook", content=_whatsapp_text_body())
+
+    assert first.status_code == 200 and retry.status_code == 200
+    assert process.await_count == 1
+
+
+def test_different_messages_are_each_processed(mocker, monkeypatch):
+    monkeypatch.setattr("core.main.validate_webhook_signature", lambda *args: True)
+    monkeypatch.setattr("core.main._sally_should_reply", mocker.AsyncMock(return_value=True))
+    process = mocker.AsyncMock(return_value=None)
+    monkeypatch.setattr("core.main._process_message", process)
+    other = json.loads(_whatsapp_text_body())
+    other["entry"][0]["changes"][0]["value"]["messages"][0]["id"] = "wamid.other-message"
+
+    client.post("/webhook", content=_whatsapp_text_body())
+    client.post("/webhook", content=json.dumps(other))
+
+    assert process.await_count == 2
+
+
+def test_failed_processing_lets_the_provider_retry_through(mocker, monkeypatch):
+    monkeypatch.setattr("core.main.validate_webhook_signature", lambda *args: True)
+    monkeypatch.setattr("core.main._sally_should_reply", mocker.AsyncMock(return_value=True))
+    process = mocker.AsyncMock(side_effect=[RuntimeError("boom"), None])
+    monkeypatch.setattr("core.main._process_message", process)
+    failing_client = TestClient(app, raise_server_exceptions=False)
+
+    first = failing_client.post("/webhook", content=_whatsapp_text_body())
+    retry = failing_client.post("/webhook", content=_whatsapp_text_body())
+
+    assert first.status_code == 500
+    assert retry.status_code == 200
+    assert process.await_count == 2
