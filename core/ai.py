@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import re
+from types import SimpleNamespace
 from datetime import datetime
 from pathlib import Path
 
@@ -13,7 +14,8 @@ from core.privacy import BirthDateClarification, PRIVACY_UNAVAILABLE, PrivacyErr
 logger = logging.getLogger(__name__)
 
 MODEL = "claude-haiku-5-5"
-MAX_TOKENS = 1024
+MAX_TOKENS = 4096
+RETRY_MAX_TOKENS = 16384
 
 _client: anthropic.Anthropic | None = None
 
@@ -1370,6 +1372,18 @@ def get_ai_response(
         system=prepared.system,
         messages=prepared.messages,
     )
+    if getattr(resp, "stop_reason", None) == "max_tokens":
+        # A reply cut off by the limit can end mid-sentence or mid-JSON; never send it.
+        logger.warning("Model reply hit the output limit; retrying with a higher limit")
+        resp = get_client().messages.create(
+            model=MODEL,
+            max_tokens=RETRY_MAX_TOKENS,
+            system=prepared.system,
+            messages=prepared.messages,
+        )
+        if getattr(resp, "stop_reason", None) == "max_tokens":
+            logger.error("Model reply hit the output limit again; using a safe fallback")
+            resp = SimpleNamespace(content=[], stop_reason="max_tokens")
     answer = next(
         (
             block.text

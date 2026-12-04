@@ -1503,3 +1503,50 @@ def test_empty_reply_reason_is_a_fixed_category(caplog, stop_reason, expected):
     with caplog.at_level(logging.WARNING):
         _log_empty_reply_reason(SimpleNamespace(stop_reason=stop_reason))
     assert expected in caplog.text
+
+
+def _limit_config():
+    config = {"client": {"name": "Kids Focus Physiotherapy", "timezone": "Asia/Singapore"}}
+    knowledge = "FAQ ID: appointment_fees\nANSWER: Initial evaluation: SGD 300.\n"
+    return config, knowledge
+
+
+def test_reply_cut_off_by_output_limit_is_retried_not_sent(monkeypatch):
+    config, knowledge = _limit_config()
+    calls = []
+
+    class FakeMessages:
+        def create(self, **kwargs):
+            calls.append(kwargs["max_tokens"])
+            if len(calls) == 1:
+                return SimpleNamespace(
+                    content=[SimpleNamespace(type="text", text='I am checking availability. {"intent": "')],
+                    stop_reason="max_tokens",
+                )
+            return SimpleNamespace(
+                content=[SimpleNamespace(type="text", text="The initial evaluation is SGD 300.")],
+                stop_reason="end_turn",
+            )
+
+    monkeypatch.setattr("core.ai.get_client", lambda: SimpleNamespace(messages=FakeMessages()))
+    answer = get_ai_response("hello", [], config, knowledge)
+
+    assert calls[0] < calls[1]
+    assert "The initial evaluation is SGD 300." in answer
+    assert '{"intent": "' not in answer
+
+
+def test_reply_cut_off_twice_is_never_sent(monkeypatch):
+    config, knowledge = _limit_config()
+
+    class FakeMessages:
+        def create(self, **kwargs):
+            return SimpleNamespace(
+                content=[SimpleNamespace(type="text", text="You may also request the same physiotherapist for all appointments,")],
+                stop_reason="max_tokens",
+            )
+
+    monkeypatch.setattr("core.ai.get_client", lambda: SimpleNamespace(messages=FakeMessages()))
+    answer = get_ai_response("hello", [], config, knowledge)
+
+    assert "same physiotherapist for all appointments," not in answer
