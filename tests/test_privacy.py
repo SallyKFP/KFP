@@ -370,3 +370,44 @@ async def test_natural_language_booking_reaches_calendar_with_real_details_only_
     assert "Booking contact phone: +6591234567" in body["description"]
     assert "2020-05-03" not in body["description"]
     assert "<PII_" not in json.dumps(body)
+
+
+@pytest.mark.parametrize("text,name", [
+    ("No referral. Zotac is my name", "Zotac"),
+    ("Her name is Sidley", "Sidley"),
+    ("The baby's name is Zotac", "Zotac"),
+    ("Sidley is my name", "Sidley"),
+])
+def test_name_statements_are_hidden_from_the_model(text, name):
+    result = prepare(text)
+    assert name not in result.messages[0]["content"]
+    assert "<PII_PERSON_" in result.messages[0]["content"]
+
+
+def test_plain_text_name_in_booking_data_is_rejected_with_a_fixed_reason():
+    result = prepare("Her name is Zotac Lim")
+    child = next(k for k, v in result._values.items() if v["kind"] == "PERSON")
+    reply = '{"intent": "booking_summary", "child_name": "Zotac Lim", "parent_name": "%s"}' % child
+    with pytest.raises(privacy.PrivacyError) as raised:
+        result.restore(reply)
+    assert raised.value.reason == "field_not_a_reference"
+    assert "Zotac" not in str(raised.value)
+
+
+def test_privacy_rejection_logs_a_fixed_reason_without_content(monkeypatch, caplog):
+    secret = "Zotac Lim"
+    result = prepare(f"Her name is {secret}")
+    monkeypatch.setattr(
+        "core.ai.prepare_request", lambda *args, **kwargs: result,
+    )
+    monkeypatch.setattr("core.ai.get_client", lambda: SimpleNamespace(messages=SimpleNamespace(
+        create=lambda **kwargs: SimpleNamespace(
+            content=[SimpleNamespace(type="text", text='{"intent": "booking_summary", "child_name": "%s"}' % secret)],
+            stop_reason="end_turn",
+        )
+    )))
+    with caplog.at_level(logging.ERROR):
+        answer = get_ai_response("Her name is " + secret, [], CONFIG, "Consultant Serena works at 30 Orange Grove Road.")
+    assert answer == privacy.PRIVACY_UNAVAILABLE
+    assert "plain text, not a reference" in caplog.text
+    assert secret not in caplog.text

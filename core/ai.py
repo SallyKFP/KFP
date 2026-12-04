@@ -454,6 +454,25 @@ def _assistant_already_requested_booking_details(history: list[dict]) -> bool:
     return False
 
 
+def _log_privacy_rejection(reason: str) -> None:
+    """Fixed categories only: the rejected reply and the chat must never be logged."""
+    logger.error("Model reply rejected: invalid privacy references")
+    if reason == "field_not_a_reference":
+        logger.error("Privacy rejection reason: a name or date field in the booking data was plain text, not a reference")
+    elif reason == "unknown_reference":
+        logger.error("Privacy rejection reason: the reply used a reference that is not in this request")
+    elif reason == "wrong_reference_kind":
+        logger.error("Privacy rejection reason: a booking field used a reference of the wrong kind")
+    elif reason == "reference_in_key":
+        logger.error("Privacy rejection reason: a reference appeared where a field name should be")
+    elif reason == "malformed_reference_json":
+        logger.error("Privacy rejection reason: references appeared next to malformed booking data")
+    elif reason == "malformed_json":
+        logger.error("Privacy rejection reason: the booking data could not be read")
+    else:
+        logger.error("Privacy rejection reason: not specified")
+
+
 def _experience_question(user_message: str) -> bool:
     text = user_message.casefold()
     return "experience" in text and any(
@@ -1513,8 +1532,8 @@ def get_ai_response(
         answer = prepared.restore(answer)
     except BirthDateClarification:
         return BirthDateClarification.response
-    except (PrivacyError, ValueError):
-        logger.error("Model reply rejected: invalid privacy references")
+    except (PrivacyError, ValueError) as exc:
+        _log_privacy_rejection(getattr(exc, "reason", "malformed_json"))
         return PRIVACY_UNAVAILABLE
     if not answer or answer.casefold() in {"null", "none"}:
         _log_empty_reply_reason(resp)
