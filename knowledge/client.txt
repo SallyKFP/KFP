@@ -97,12 +97,48 @@ Use these entries as the canonical answers for matching questions. Match by mean
 FAQ ID: physiotherapist_experience_and_continuity
 CATEGORY: consultant_selection
 SAMPLE QUESTIONS:
-- Which physiotherapist has the most experience treating infants with torticollis?
-- Who has experience with fibromatosis colli?
 - Can all three appointments be with the same physiotherapist?
 - Can we see the same physiotherapist throughout our stay?
-ANSWER: All of our consultants are experienced in various areas of paediatric physiotherapy and will be able to help your child. You may request the same physiotherapist for all appointments, subject to calendar availability. If your preferred physiotherapist is unavailable, you may choose another physiotherapist or wait for your preferred one.
+ANSWER: You may request the same physiotherapist for all appointments, subject to calendar availability. If your preferred physiotherapist is unavailable, you may choose another physiotherapist or wait for your preferred one.
 HUMAN REVIEW REQUIRED: YES
+
+FAQ ID: consultant_expertise_and_scope
+CATEGORY: consultant_selection
+SAMPLE QUESTIONS:
+- Which consultant is more experienced in spasticity management?
+- Which consultant is a specialist in cerebral palsy?
+- Which physiotherapist has expertise in treating premature infants?
+- Who is the most experienced consultant for a particular condition?
+ANSWER: Both of our consultants are highly experienced in paediatric physiotherapy. Our services support infants and premature babies, children and teens with a large variety of diagnoses and situations, including:
+- Cerebral palsy
+- Prematurity
+- Infants diagnosed with or at risk of motor and developmental delays
+- Infants with delayed milestones
+- General deconditioning due to chronic illness or prolonged hospitalisations
+- Hypertonia
+- Hypotonia
+- Spasticity
+- Rehabilitation after orthopaedic, spinal, neurological and oncologic surgeries
+- Intensive physiotherapy after Botox therapy, selective dorsal rhizotomy and specific surgeries and procedures
+- Traumatic brain injuries
+- Spinal cord injuries
+- Brachial plexus injuries and palsies
+- Muscular torticollis and plagiocephaly or asymmetrical head shapes
+- Postural club feet
+- Developmental musculoskeletal conditions such as in-toe/out-toe walking, knock knees and bow legs
+- Leg and feet pains after exertion
+- Hypermobility and connective tissue disorders such as Ehlers-Danlos syndrome
+- Congenital, structural, idiopathic and neuromuscular scoliosis
+- Neckaches, backaches and muscular pains
+- Athletic injuries
+- Juvenile rheumatoid or idiopathic arthritis
+- Developmental coordination difficulties or clumsiness
+- Dyspraxia
+- Autistic spectrum disorder
+- Muscular dystrophies
+- Spinal muscular atrophies
+- Infants who experience abnormal muscle tone, muscle weakness, motor delays and disorders
+HUMAN REVIEW REQUIRED: NO
 
 FAQ ID: consultant_names
 CATEGORY: consultants

@@ -36,3 +36,12 @@ def test_missing_env_var_raises(tmp_path):
 def test_file_not_found_raises():
     with pytest.raises(ConfigError):
         load_config(Path("/nonexistent/config.yaml"))
+
+
+def test_booking_cancellation_policy_contains_only_weekday_policy():
+    policy = load_config()["booking"]["cancellation_policy"]
+
+    assert "Weekday cancellations within 36 hours" in policy
+    assert "Weekday rescheduling is allowed only" in policy
+    assert "A patient residing in Singapore" not in policy
+    assert "Saturday appointments" not in policy

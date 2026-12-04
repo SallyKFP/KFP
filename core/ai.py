@@ -51,6 +51,11 @@ _CLINICAL_REVIEW_WORDS = re.compile(
     r"gait|walking|balance|coordination|mobility|toe walking|muscle tone)\b",
     re.IGNORECASE,
 )
+_CLINICAL_ADVICE_REQUEST_WORDS = re.compile(
+    r"\b(?:what (?:should|can)|what treatment|which treatment|what exercises?|"
+    r"how (?:should|can|do) (?:i|we)|diagnos\w*|interpret\w*)\b",
+    re.IGNORECASE,
+)
 _INITIAL_EVALUATION_SKIP_WORDS = re.compile(
     r"\b(?:skip|bypass|avoid|without|do we need|is it possible to|can we)\b"
     r".{0,60}\b(?:initial evaluation|initial assessment|first evaluation|first assessment)\b"
@@ -71,8 +76,9 @@ _APPOINTMENT_PREFERENCE_WORDS = re.compile(
     re.IGNORECASE,
 )
 _CONSULTANT_EXPERIENCE_WORDS = re.compile(
-    r"\b(?:most relevant experience|most experienced|experience|expertise|"
-    r"speciali[sz]\w*|background|best suited|best qualified)\b",
+    r"\b(?:most relevant experience|(?:most|more) experienced|experience|"
+    r"experienced|expertise|speciali[sz]\w*|specialists?|specialt(?:y|ies)|"
+    r"background|best suited|best qualified)\b",
     re.IGNORECASE,
 )
 _SAME_PHYSIOTHERAPIST_WORDS = re.compile(
@@ -455,6 +461,24 @@ def _experience_question(user_message: str) -> bool:
     )
 
 
+def _is_consultant_expertise_question(user_message: str) -> bool:
+    return bool(
+        _CONSULTANT_EXPERIENCE_WORDS.search(user_message)
+        and re.search(
+            r"\b(?:consultants?|physiotherapists?|physios?|therapists?)\b",
+            user_message,
+            re.IGNORECASE,
+        )
+        and not _CLINICAL_ADVICE_REQUEST_WORDS.search(user_message)
+    )
+
+
+def _consultant_expertise_answer(user_message: str, knowledge: str) -> str | None:
+    if not _is_consultant_expertise_question(user_message):
+        return None
+    return _get_faq_answer(knowledge, "consultant_expertise_and_scope")
+
+
 def _log_empty_reply_reason(resp) -> None:
     """Fixed categories only: the model's text and the chat must never be logged."""
     reason = getattr(resp, "stop_reason", None)
@@ -482,7 +506,10 @@ def _safe_fallback_answer(
     if fee_answer:
         parts.append(fee_answer)
 
-    if _experience_question(user_message):
+    expertise_answer = _consultant_expertise_answer(user_message, knowledge)
+    if expertise_answer:
+        parts.append(expertise_answer)
+    elif _experience_question(user_message):
         experience_answer = _get_faq_answer(knowledge, "physiotherapist_experience_and_continuity")
         if experience_answer:
             parts.append(experience_answer)
@@ -605,7 +632,10 @@ def _ensure_requested_next_steps(
     ):
         parts.append(f"Just a moment please, I'll reach out to {consultant}.")
 
-    if _CLINICAL_REVIEW_WORDS.search(user_message):
+    if (
+        _CLINICAL_REVIEW_WORDS.search(user_message)
+        and not _is_consultant_expertise_question(user_message)
+    ):
         if not (
             "a consultant would need to review" in answer.casefold()
             or "consultant needs to review" in answer.casefold()
@@ -820,14 +850,9 @@ def _multi_part_clinic_answer(
             "of special needs, though their therapy styles differ."
         )
 
-    if (
-        _CONSULTANT_EXPERIENCE_WORDS.search(user_message)
-        and re.search(r"\b(?:physio\w*|therapist\w*|consultant\w*)\b", user_message, re.IGNORECASE)
-    ):
-        parts.append(
-            "All of our consultants are experienced in various areas of paediatric "
-            "physiotherapy and will be able to help your child."
-        )
+    expertise_answer = _consultant_expertise_answer(user_message, knowledge)
+    if expertise_answer:
+        parts.append(expertise_answer)
 
     if _SAME_PHYSIOTHERAPIST_WORDS.search(user_message):
         parts.append(
@@ -980,7 +1005,7 @@ def build_system_prompt(
             if booking_enabled
             else "Offer the appointment-information list to request the initial evaluation."
         ),
-        "When asked which consultant or physiotherapist has the most experience or experience with a particular paediatric condition, do not rank consultants or compare individual profiles. Reply that all consultants are experienced in various areas of paediatric physiotherapy and will be able to help the child. Do not add a comparison or say the administrative team needs to identify a best match.",
+        "When asked which consultant or physiotherapist is a specialist, has the most experience, or is more experienced in a paediatric condition, do not rank consultants or assign the condition to one individual. Use the consultant_expertise_and_scope FAQ: state that both consultants are highly experienced and give the clinic's combined areas of expertise. This is a factual question about clinic scope, not a request for clinical advice; do not say you cannot compare profiles or add a clinical-review or administrative-handover notice unless the user also asks for patient-specific advice or another issue requiring handover.",
         (
             "When asked whether multiple appointments can be with the same physiotherapist, say they may request the same physiotherapist, subject to availability. Confirm each appointment only after it is booked."
             if booking_enabled
@@ -1262,6 +1287,18 @@ def get_ai_response(
         if multi_part_answer:
             return _ensure_requested_next_steps(
                 multi_part_answer,
+                user_message,
+                knowledge,
+                None,
+                history,
+                booking_enabled,
+            )
+
+    if not is_multi_part_query:
+        expertise_answer = _consultant_expertise_answer(user_message, knowledge)
+        if expertise_answer:
+            return _ensure_requested_next_steps(
+                expertise_answer,
                 user_message,
                 knowledge,
                 None,

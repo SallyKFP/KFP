@@ -126,7 +126,8 @@ def test_build_system_prompt_encourages_natural_grounded_answers():
     assert "When a caregiver asks about fees or charges" in prompt
     assert "follow a matching referral-and-fees FAQ if one exists" in prompt
     assert "use the appointment_slot_availability FAQ" in prompt
-    assert "do not rank consultants or compare individual profiles" in prompt
+    assert "do not rank consultants or assign the condition to one individual" in prompt
+    assert "Use the consultant_expertise_and_scope FAQ" in prompt
     assert "When asked whether multiple appointments can be with the same physiotherapist" in prompt
     assert "use the home_visits FAQ" in prompt
     assert "Do not promise or imply that a home visit can be arranged" in prompt
@@ -1048,10 +1049,9 @@ def test_multipart_experience_and_same_physiotherapist_queries_are_answered():
         load_knowledge(),
     )
 
-    assert (
-        "All of our consultants are experienced in various areas of paediatric "
-        "physiotherapy and will be able to help your child."
-    ) in answer
+    assert "Both of our consultants are highly experienced in paediatric physiotherapy." in answer
+    assert "Cerebral palsy" in answer
+    assert "Ehlers-Danlos syndrome" in answer
     assert "Serena Kwa's profile" not in answer
     assert "Diana Ng's profile" not in answer
     assert "fibromatosis colli" not in answer
@@ -1210,7 +1210,62 @@ def test_knowledge_has_concise_consultant_faq():
 
     assert "FAQ ID: consultant_names" in knowledge
     assert "FAQ ID: physiotherapist_experience_and_continuity" in knowledge
+    assert "FAQ ID: consultant_expertise_and_scope" in knowledge
     assert "ANSWER: Our consultants are Sarah Wong, Diana Ng, and Serena Kwa." in knowledge
+
+
+def test_consultant_expertise_question_uses_scope_faq_without_clinical_handover(monkeypatch):
+    from core.ai import load_knowledge
+
+    def unexpected_model_call():
+        raise AssertionError("Expertise questions should use the knowledge FAQ directly")
+
+    monkeypatch.setattr("core.ai.get_client", unexpected_model_call)
+
+    answer = get_ai_response(
+        "Which consultant is more experienced in spasticity management?",
+        [],
+        {"client": {"name": "Kids Focus Physiotherapy"}},
+        load_knowledge(),
+    )
+
+    assert answer.startswith("Both of our consultants are highly experienced")
+    assert "Spasticity" in answer
+    assert "Spinal muscular atrophies" in answer
+    assert "consultant would need to review" not in answer
+    assert "cannot provide medical advice" not in answer
+    assert "cannot compare" not in answer
+
+
+def test_expertise_answer_does_not_swallow_a_clinical_advice_request(monkeypatch):
+    class FakeMessages:
+        def create(self, **kwargs):
+            return SimpleNamespace(
+                content=[
+                    SimpleNamespace(
+                        type="text",
+                        text=(
+                            "A physiotherapist would need to assess your daughter "
+                            "before recommending treatment."
+                        ),
+                    ),
+                ],
+            )
+
+    client = SimpleNamespace(messages=FakeMessages())
+    monkeypatch.setattr("core.ai.get_client", lambda: client)
+
+    answer = get_ai_response(
+        "Which consultant specializes in spasticity, and what treatment should my daughter receive?",
+        [],
+        {"client": {"name": "Kids Focus Physiotherapy"}},
+        "FAQ ID: consultant_expertise_and_scope\n"
+        "ANSWER: Both consultants are highly experienced.\n"
+        "HUMAN REVIEW REQUIRED: NO\n",
+    )
+
+    assert "assess your daughter" in answer
+    assert "Both consultants are highly experienced." not in answer
 
 
 def test_knowledge_includes_verified_clinic_facilities_and_access():

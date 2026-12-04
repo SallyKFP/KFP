@@ -23,7 +23,7 @@ booking:
   business_hours:
     start: "08:00"
     end: "18:00"
-  cancellation_policy: "Weekday cancellations within 36 hours of the appointment incur a charge equal to 100% of the physiotherapy fee. Weekday rescheduling is allowed only when requested more than 36 hours before the appointment. Within or exactly 36 hours, rescheduling is allowed only with a valid medical certificate (MC); without a valid MC, the patient must cancel and make a new booking from scratch, providing all booking details again, and the 100% cancellation charge applies. A patient residing in Singapore may book one weekday appointment without prepayment; additional appointments require prepayment and administrative assistance. Patients not residing in Singapore need administrative review. Saturday appointments are single interventions prepaid at SGD 300 and non-refundable. Rescheduling is allowed only when requested more than 36 hours ahead; within or exactly 36 hours, a valid medical certificate is required. Without one, the patient must cancel and make a new booking from scratch, and the 100% cancellation charge applies. The bot does not book or reschedule Saturday appointments; refer these requests to the administrative team."
+  cancellation_policy: "Weekday cancellations within 36 hours of the appointment incur a charge equal to 100% of the physiotherapy fee. Weekday rescheduling is allowed only when requested more than 36 hours before the appointment. Within or exactly 36 hours, rescheduling is allowed only with a valid medical certificate (MC). Without a valid MC, the appointment must be cancelled and rebooked from scratch; the 100% cancellation charge applies."
   services:
     - name: "Initial evaluation"
       duration_minutes: 60
