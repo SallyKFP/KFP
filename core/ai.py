@@ -446,6 +446,28 @@ def _assistant_already_requested_booking_details(history: list[dict]) -> bool:
     return False
 
 
+def _experience_question(user_message: str) -> bool:
+    text = user_message.casefold()
+    return "experience" in text and any(
+        word in text for word in ("consultant", "physio", "therapist", "who ", "which ")
+    )
+
+
+def _log_empty_reply_reason(resp) -> None:
+    """Fixed categories only: the model's text and the chat must never be logged."""
+    reason = getattr(resp, "stop_reason", None)
+    if reason == "refusal":
+        logger.warning("Empty model reply: the model declined to answer")
+    elif reason == "max_tokens":
+        logger.warning("Empty model reply: output limit reached before any text")
+    elif reason == "end_turn":
+        logger.warning("Empty model reply: the model ended its turn without text")
+    elif reason == "tool_use":
+        logger.warning("Empty model reply: the model requested a tool instead of text")
+    else:
+        logger.warning("Empty model reply: stop reason not recognised")
+
+
 def _safe_fallback_answer(
     user_message: str,
     knowledge: str,
@@ -457,6 +479,11 @@ def _safe_fallback_answer(
     fee_answer = _fee_question_answer(user_message, knowledge)
     if fee_answer:
         parts.append(fee_answer)
+
+    if _experience_question(user_message):
+        experience_answer = _get_faq_answer(knowledge, "physiotherapist_experience_and_continuity")
+        if experience_answer:
+            parts.append(experience_answer)
 
     if (
         (_needs_appointment_details(user_message) or _should_include_appointment_details(user_message))
@@ -1359,6 +1386,7 @@ def get_ai_response(
         logger.error("Model reply rejected: invalid privacy references")
         return PRIVACY_UNAVAILABLE
     if not answer or answer.casefold() in {"null", "none"}:
+        _log_empty_reply_reason(resp)
         logger.warning("Model returned an empty/null response; using a safe fallback")
         return _safe_fallback_answer(
             user_message,
