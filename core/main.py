@@ -183,6 +183,51 @@ def _acquire_message_lock(phone: str, ttl: int = 15) -> bool:
     return True
 
 
+_seen_message_ids: dict[str, float] = {}  # WhatsApp message id -> expiry timestamp
+MESSAGE_DEDUPE_TTL = 60 * 60
+
+
+def _first_delivery(phone: str, message_id: str | None) -> bool:
+    """True the first time a WhatsApp message id arrives; False for provider retries.
+
+    The provider resends a webhook it did not get an answer to within a few
+    seconds, which would otherwise produce the same reply several times.
+    """
+    if not isinstance(message_id, str) or not message_id.strip():
+        return True
+    seen_key = f"{phone}:{message_id}"
+    r = _get_pending_payment_redis()
+    if r:
+        try:
+            return bool(r.set(f"msg_seen:{seen_key}", "1", nx=True, ex=MESSAGE_DEDUPE_TTL))
+        except Exception:
+            logger.error('Could not check for duplicate message; processing it')
+            return True
+    import time
+    now = time.time()
+    for key in [k for k, expiry in _seen_message_ids.items() if expiry <= now]:
+        del _seen_message_ids[key]
+    if seen_key in _seen_message_ids:
+        return False
+    _seen_message_ids[seen_key] = now + MESSAGE_DEDUPE_TTL
+    return True
+
+
+def _forget_delivery(phone: str, message_id: str | None) -> None:
+    """Let the provider's retry through when processing failed unexpectedly."""
+    if not isinstance(message_id, str) or not message_id.strip():
+        return
+    seen_key = f"{phone}:{message_id}"
+    r = _get_pending_payment_redis()
+    if r:
+        try:
+            r.delete(f"msg_seen:{seen_key}")
+        except Exception:
+            pass
+    else:
+        _seen_message_ids.pop(seen_key, None)
+
+
 def _release_message_lock(phone: str):
     r = _get_pending_payment_redis()
     if r:
@@ -1078,6 +1123,13 @@ async def receive_message(request: Request):
     except (KeyError, IndexError):
         return Response(status_code=200)
 
+    # Only messages Sally will actually handle are marked as seen, so a message
+    # left for staff can still be processed if it is sent again after a resume.
+    message_id = message.get("id")
+    if not _first_delivery(phone, message_id):
+        logger.info('Duplicate message delivery ignored')
+        return Response(status_code=200)
+
     # Prevent concurrent processing for the same phone number
     if not _acquire_message_lock(phone):
         logger.info('Message queued in history while another request is processing')
@@ -1094,6 +1146,9 @@ async def receive_message(request: Request):
     except PrivacyError:
         logger.error("Message processing blocked: private history unavailable")
         await WA.send_text(phone, PRIVACY_UNAVAILABLE)
+    except Exception:
+        _forget_delivery(phone, message_id)
+        raise
     finally:
         _release_message_lock(phone)
 
