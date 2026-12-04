@@ -173,4 +173,4 @@ def test_failure_reason_distinguishes_unknown_code_from_unknown_format(caplog):
         _log_failure_reason(httpx.Response(400, json={"error": {"code": 131009}}))
     assert "provider error code not recognised" in caplog.text
     assert "unexpected format" in caplog.text
-    assert "invalid or missing parameter" in caplog.text
+    assert "parameter value not valid" in caplog.text
