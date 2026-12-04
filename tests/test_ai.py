@@ -1459,3 +1459,47 @@ def test_build_system_prompt_with_booking_and_invalid_configured_days():
     prompt = build_system_prompt(config, "knowledge")
 
     assert "Configured clinic appointment weekdays: No appointment days are configured." in prompt
+
+
+def test_empty_model_reply_answers_consultant_experience_from_faq(monkeypatch, caplog):
+    import logging
+
+    config = {"client": {"name": "Kids Focus Physiotherapy", "timezone": "Asia/Singapore"}}
+    knowledge = (
+        "FAQ ID: physiotherapist_experience_and_continuity\n"
+        "ANSWER: All of our consultants are experienced in various areas of paediatric physiotherapy.\n"
+        "HUMAN REVIEW REQUIRED: YES\n"
+    )
+
+    class FakeMessages:
+        def create(self, **kwargs):
+            return SimpleNamespace(content=[], stop_reason="end_turn")
+
+    monkeypatch.setattr("core.ai.get_client", lambda: SimpleNamespace(messages=FakeMessages()))
+
+    with caplog.at_level(logging.WARNING):
+        answer = get_ai_response(
+            "Which consultant has the most experience seeing breech patients?",
+            [],
+            config,
+            knowledge,
+        )
+
+    assert "All of our consultants are experienced" in answer
+    assert "couldn't generate a reply" not in answer
+    assert "ended its turn without text" in caplog.text
+
+
+@pytest.mark.parametrize("stop_reason,expected", [
+    ("refusal", "declined to answer"),
+    ("max_tokens", "output limit reached"),
+    ("tool_use", "requested a tool"),
+    (None, "stop reason not recognised"),
+])
+def test_empty_reply_reason_is_a_fixed_category(caplog, stop_reason, expected):
+    import logging
+    from core.ai import _log_empty_reply_reason
+
+    with caplog.at_level(logging.WARNING):
+        _log_empty_reply_reason(SimpleNamespace(stop_reason=stop_reason))
+    assert expected in caplog.text
