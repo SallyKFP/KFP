@@ -27,10 +27,14 @@ PRIVACY_UNAVAILABLE = (
 
 
 class PrivacyError(RuntimeError):
-    """Always use a fixed message: causes can contain patient data."""
+    """Always use a fixed message: causes can contain patient data.
 
-    def __init__(self):
+    ``reason`` is one of a few fixed codes, never text from a message.
+    """
+
+    def __init__(self, reason: str = "unspecified"):
         super().__init__("Privacy processing unavailable")
+        self.reason = reason
 
 
 class BirthDateClarification(PrivacyError):
@@ -75,6 +79,12 @@ _NAME_LABEL = re.compile(
     rf"|\bmy\s+(?:full\s+)?name\s+is\s+|\b(?:I am|I'm|I’m)\s+"
     rf"|\b(?:referral|referring (?:doctor|person)|referred by|doctor|dr\.)\s*(?::|is)?\s+)"
     rf"(?:Dr\.?\s+)?(?P<value>{_NAME})", re.I,
+)
+_NAME_STATEMENT = re.compile(
+    rf"(?:\b(?:her|his|their|the\s+(?:baby|child|patient)|baby|child|patient|daughter|son)"
+    rf"(?:'s|’s)?\s+(?:full\s+)?name\s+is\s+(?P<value>{_NAME})"
+    rf"|(?<![\w'’-])(?P<value2>{_NAME})\s+is\s+(?:my|our|her|his|the\s+(?:baby|child|patient)(?:'s|’s)?)"
+    rf"\s+(?:full\s+)?name\b)", re.I,
 )
 _CHILD_NAME = re.compile(
     rf"\b(?:my|our)\s+(?:son|daughter|child)\s+(?P<value>{_NAME})", re.I,
@@ -121,6 +131,13 @@ def contextual_spans(text: str) -> list[tuple[int, int, str]]:
             if (value and value.casefold() not in _NOT_NAMES
                     and (kind != "PERSON" or value.split()[0].casefold() not in _NOT_NAME_STARTS)):
                 spans.append((start, start + len(value), kind))
+    for match in _NAME_STATEMENT.finditer(text):
+        group = "value" if match.group("value") else "value2"
+        start, end = match.span(group)
+        value = text[start:end].strip()
+        if (value and value.casefold() not in _NOT_NAMES
+                and value.split()[0].casefold() not in _NOT_NAME_STARTS):
+            spans.append((start, start + len(value), "PERSON"))
     for match in _TITLE_NAMES.finditer(text):
         for group in ("child", "parent"):
             spans.append((*match.span(group), "PERSON"))
@@ -338,7 +355,7 @@ class PreparedRequest:
         def replace(match):
             entry = self._values.get(match.group())
             if entry is None:
-                raise PrivacyError()
+                raise PrivacyError("unknown_reference")
             return entry["value"]
 
         # Restore JSON string values through the JSON encoder, never string-splice
@@ -352,7 +369,7 @@ class PreparedRequest:
         if match:
             data = json.loads(match.group())
             if any(TOKEN_LIKE.search(str(k)) for k in data):
-                raise PrivacyError()
+                raise PrivacyError("reference_in_key")
             restored = {k: restore_text(v) if isinstance(v, str) else v for k, v in data.items()}
             for key in ("child_name", "parent_name", "child_dob", "booking_phone", "referral_name", "patient_name"):
                 if key not in data:
@@ -365,20 +382,20 @@ class PreparedRequest:
                 if key == "referral_name" and isinstance(value, str):
                     reference = re.sub(r"^Dr\.?\s+", "", value, flags=re.I)
                 if not isinstance(reference, str) or not TOKEN.fullmatch(reference) or reference not in self._values:
-                    raise PrivacyError()
+                    raise PrivacyError("field_not_a_reference")
                 kind = self._values[reference]["kind"]
                 if key == "child_dob":
                     if kind != "DOB":
-                        raise PrivacyError()
+                        raise PrivacyError("wrong_reference_kind")
                     restored[key] = _birth_date_iso(restored[key])
                 elif key == "booking_phone" and kind not in {"PHONE_NUMBER", "SG_CONTACT", "IDENTIFIER"}:
-                    raise PrivacyError()
+                    raise PrivacyError("wrong_reference_kind")
                 elif key.endswith("name") and kind != "PERSON":
-                    raise PrivacyError()
+                    raise PrivacyError("wrong_reference_kind")
             return (restore_text(text[:match.start()]) + json.dumps(restored, ensure_ascii=False)
                     + restore_text(text[match.end():]))
         if TOKEN_LIKE.search(text) and "{" in text:
-            raise PrivacyError()
+            raise PrivacyError("malformed_reference_json")
         return restore_text(text)
 
 
