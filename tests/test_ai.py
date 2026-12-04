@@ -1050,8 +1050,9 @@ def test_multipart_experience_and_same_physiotherapist_queries_are_answered():
     )
 
     assert "Both of our consultants are highly experienced in paediatric physiotherapy." in answer
-    assert "Cerebral palsy" in answer
-    assert "Ehlers-Danlos syndrome" in answer
+    assert "muscular torticollis" in answer
+    assert "Athletic injuries" not in answer
+    assert "Ehlers-Danlos syndrome" not in answer
     assert "Serena Kwa's profile" not in answer
     assert "Diana Ng's profile" not in answer
     assert "fibromatosis colli" not in answer
@@ -1211,6 +1212,7 @@ def test_knowledge_has_concise_consultant_faq():
     assert "FAQ ID: consultant_names" in knowledge
     assert "FAQ ID: physiotherapist_experience_and_continuity" in knowledge
     assert "FAQ ID: consultant_expertise_and_scope" in knowledge
+    assert "FAQ ID: physiotherapy_areas_of_support" in knowledge
     assert "ANSWER: Our consultants are Sarah Wong, Diana Ng, and Serena Kwa." in knowledge
 
 
@@ -1230,8 +1232,9 @@ def test_consultant_expertise_question_uses_scope_faq_without_clinical_handover(
     )
 
     assert answer.startswith("Both of our consultants are highly experienced")
-    assert "Spasticity" in answer
-    assert "Spinal muscular atrophies" in answer
+    assert "spasticity" in answer
+    assert "Athletic injuries" not in answer
+    assert "Cerebral palsy" not in answer
     assert "consultant would need to review" not in answer
     assert "cannot provide medical advice" not in answer
     assert "cannot compare" not in answer

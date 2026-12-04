@@ -476,7 +476,56 @@ def _is_consultant_expertise_question(user_message: str) -> bool:
 def _consultant_expertise_answer(user_message: str, knowledge: str) -> str | None:
     if not _is_consultant_expertise_question(user_message):
         return None
-    return _get_faq_answer(knowledge, "consultant_expertise_and_scope")
+
+    answer = _get_faq_answer(knowledge, "consultant_expertise_and_scope")
+    areas = _get_faq_answer(knowledge, "physiotherapy_areas_of_support")
+    if not answer or not areas:
+        return answer
+
+    ignored_terms = {
+        "consultant", "consultants", "physiotherapist", "physiotherapists",
+        "physio", "physios", "therapist", "therapists", "which", "who",
+        "more", "most", "experienced", "experience", "expertise",
+        "specialist", "specialists", "specialty", "specialties",
+        "relevant", "best", "suited", "qualified", "in", "with", "for",
+        "the", "a", "an", "and", "of", "to", "is", "are", "has", "have",
+        "does", "do", "my", "our", "your", "their", "child", "children",
+        "son", "daughter", "infant", "infants", "baby", "babies",
+        "condition", "conditions", "area", "areas",
+        "management", "treatment",
+    }
+
+    def normalize_term(term: str) -> str:
+        if term == "spasticism":
+            return "spasticity"
+        if term == "premature":
+            return "prematurity"
+        if term.endswith("ies") and len(term) > 5:
+            return term[:-3] + "y"
+        if term.endswith("s") and len(term) > 4:
+            return term[:-1]
+        return term
+
+    query_terms = {
+        normalize_term(term)
+        for term in re.findall(r"[a-z]+", user_message.casefold())
+        if term not in ignored_terms
+    }
+    relevant_areas = []
+    for line in areas.splitlines():
+        if not line.startswith("- "):
+            continue
+        area = line[2:].strip()
+        area_terms = {
+            normalize_term(term)
+            for term in re.findall(r"[a-z]+", area.casefold())
+        }
+        if query_terms.intersection(area_terms):
+            relevant_areas.append(area[0].lower() + area[1:])
+
+    if relevant_areas:
+        answer += "\n\nRelevant areas include " + "; ".join(relevant_areas) + "."
+    return answer
 
 
 def _log_empty_reply_reason(resp) -> None:
@@ -1005,7 +1054,7 @@ def build_system_prompt(
             if booking_enabled
             else "Offer the appointment-information list to request the initial evaluation."
         ),
-        "When asked which consultant or physiotherapist is a specialist, has the most experience, or is more experienced in a paediatric condition, do not rank consultants or assign the condition to one individual. Use the consultant_expertise_and_scope FAQ: state that both consultants are highly experienced and give the clinic's combined areas of expertise. This is a factual question about clinic scope, not a request for clinical advice; do not say you cannot compare profiles or add a clinical-review or administrative-handover notice unless the user also asks for patient-specific advice or another issue requiring handover.",
+        "When asked which consultant or physiotherapist is a specialist, has the most experience, or is more experienced in a paediatric condition, do not rank consultants or assign the condition to one individual. Use the consultant_expertise_and_scope FAQ: state that both consultants are highly experienced and mention only the matching area or areas from the physiotherapy_areas_of_support FAQ. Do not list unrelated conditions. This is a factual question about clinic scope, not a request for clinical advice; do not say you cannot compare profiles or add a clinical-review or administrative-handover notice unless the user also asks for patient-specific advice or another issue requiring handover. Use the full physiotherapy_areas_of_support FAQ only when the user asks broadly which conditions or areas the clinic supports.",
         (
             "When asked whether multiple appointments can be with the same physiotherapist, say they may request the same physiotherapist, subject to availability. Confirm each appointment only after it is booked."
             if booking_enabled

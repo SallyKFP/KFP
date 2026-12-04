@@ -109,7 +109,16 @@ SAMPLE QUESTIONS:
 - Which consultant is a specialist in cerebral palsy?
 - Which physiotherapist has expertise in treating premature infants?
 - Who is the most experienced consultant for a particular condition?
-ANSWER: Both of our consultants are highly experienced in paediatric physiotherapy. Our services support infants and premature babies, children and teens with a large variety of diagnoses and situations, including:
+ANSWER: Both of our consultants are highly experienced in paediatric physiotherapy. Our clinic supports children across a wide range of conditions.
+HUMAN REVIEW REQUIRED: NO
+
+FAQ ID: physiotherapy_areas_of_support
+CATEGORY: services
+SAMPLE QUESTIONS:
+- What conditions does your physiotherapy team treat?
+- What areas of paediatric physiotherapy do you support?
+- Does the clinic help with a wide range of children's conditions?
+ANSWER: Our physiotherapy services support infants and premature babies, children and teens with a large variety of diagnoses and situations, including:
 - Cerebral palsy
 - Prematurity
 - Infants diagnosed with or at risk of motor and developmental delays
