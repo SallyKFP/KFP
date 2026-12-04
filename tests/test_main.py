@@ -815,6 +815,89 @@ async def test_booking_intent_is_ignored_for_acknowledgement_after_confirmation(
 
 
 @pytest.mark.asyncio
+async def test_consultant_expertise_with_child_condition_does_not_trigger_handover(mocker):
+    from core.history import InMemoryHistory
+    from core.main import _process_message
+
+    history = InMemoryHistory()
+    mocker.patch("core.main.HISTORY", history)
+    mocker.patch("core.main.CONFIG", {"modules": {"booking": True}})
+    mocker.patch(
+        "core.main._handle_whatsapp_attendance_confirmation",
+        new_callable=mocker.AsyncMock,
+        return_value=False,
+    )
+    mocker.patch(
+        "core.main.get_ai_response",
+        return_value=(
+            "Both of our consultants are highly experienced in paediatric "
+            "physiotherapy. Muscular torticollis is one of the conditions our "
+            "clinic supports.\n\n"
+            "I can't assess your child's head tilt over chat, so a consultant "
+            "would need to review it at the appointment.\n\n"
+            "Before I summarise the booking, could you confirm the patient's name?\n"
+            '{"intent": "handover", "reason": "clinical"}'
+        ),
+    )
+    pause = mocker.patch(
+        "core.main._pause_for_handover",
+        new_callable=mocker.AsyncMock,
+    )
+    send = mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
+
+    await _process_message(
+        "6591234567",
+        "12 Nov 2026. Parent's name is Thomas Shen. Which consultant has more "
+        "experience in head tilting? That's what my child has.",
+    )
+
+    pause.assert_not_awaited()
+    send.assert_awaited_once()
+    response = send.call_args.args[1]
+    assert "Muscular torticollis" in response
+    assert "confirm the patient's name" in response
+    assert "can't assess" not in response
+    assert "consultant would need to review" not in response
+    assert "team will get back to you" not in response
+
+
+@pytest.mark.asyncio
+async def test_consultant_expertise_plus_treatment_advice_still_hands_over(mocker):
+    from core.history import InMemoryHistory
+    from core.main import _process_message
+
+    history = InMemoryHistory()
+    mocker.patch("core.main.HISTORY", history)
+    mocker.patch("core.main.CONFIG", {"modules": {"booking": True}})
+    mocker.patch(
+        "core.main._handle_whatsapp_attendance_confirmation",
+        new_callable=mocker.AsyncMock,
+        return_value=False,
+    )
+    mocker.patch(
+        "core.main.get_ai_response",
+        return_value=(
+            "A physiotherapist would need to assess your child before recommending "
+            "treatment.\n"
+            '{"intent": "handover", "reason": "clinical"}'
+        ),
+    )
+    pause = mocker.patch(
+        "core.main._pause_for_handover",
+        new_callable=mocker.AsyncMock,
+    )
+    mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
+
+    await _process_message(
+        "6591234567",
+        "Which consultant has more experience in spasticity, and what treatment "
+        "should my child receive?",
+    )
+
+    pause.assert_awaited_once_with("whatsapp", "6591234567", "clinical")
+
+
+@pytest.mark.asyncio
 async def test_booking_intent_requires_confirmation_prompt_and_explicit_reply(mocker):
     from core.main import _process_message
 

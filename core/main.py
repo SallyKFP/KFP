@@ -19,9 +19,12 @@ from starlette.middleware.sessions import SessionMiddleware
 from config.loader import load_config
 from core.ai import (
     attendance_confirmation_details,
+    consultant_expertise_answer,
     extract_booking_intent,
     get_ai_response,
+    is_consultant_expertise_question,
     load_knowledge,
+    remove_clinical_review_notices,
 )
 from core.contact_names import format_patient_parent_label
 from core.handover import (
@@ -1242,6 +1245,17 @@ async def _process_message(phone: str, user_text: str):
     intent, visible_response = extract_booking_intent(ai_response)
 
     if intent and intent.get("intent") == "handover":
+        if (
+            handover_reason(intent) == "clinical"
+            and is_consultant_expertise_question(user_text)
+        ):
+            response = remove_clinical_review_notices(visible_response)
+            if not response:
+                response = consultant_expertise_answer(user_text, KNOWLEDGE) or ""
+            if response:
+                HISTORY.add(phone, "assistant", response)
+                await WA.send_text(phone, response)
+                return
         if (
             CONFIG.get("modules", {}).get("booking")
             and is_consultation_booking_request(user_text)

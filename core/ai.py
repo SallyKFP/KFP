@@ -461,7 +461,7 @@ def _experience_question(user_message: str) -> bool:
     )
 
 
-def _is_consultant_expertise_question(user_message: str) -> bool:
+def is_consultant_expertise_question(user_message: str) -> bool:
     return bool(
         _CONSULTANT_EXPERIENCE_WORDS.search(user_message)
         and re.search(
@@ -473,8 +473,8 @@ def _is_consultant_expertise_question(user_message: str) -> bool:
     )
 
 
-def _consultant_expertise_answer(user_message: str, knowledge: str) -> str | None:
-    if not _is_consultant_expertise_question(user_message):
+def consultant_expertise_answer(user_message: str, knowledge: str) -> str | None:
+    if not is_consultant_expertise_question(user_message):
         return None
 
     answer = _get_faq_answer(knowledge, "consultant_expertise_and_scope")
@@ -555,7 +555,7 @@ def _safe_fallback_answer(
     if fee_answer:
         parts.append(fee_answer)
 
-    expertise_answer = _consultant_expertise_answer(user_message, knowledge)
+    expertise_answer = consultant_expertise_answer(user_message, knowledge)
     if expertise_answer:
         parts.append(expertise_answer)
     elif _experience_question(user_message):
@@ -683,7 +683,7 @@ def _ensure_requested_next_steps(
 
     if (
         _CLINICAL_REVIEW_WORDS.search(user_message)
-        and not _is_consultant_expertise_question(user_message)
+        and not is_consultant_expertise_question(user_message)
     ):
         if not (
             "a consultant would need to review" in answer.casefold()
@@ -758,6 +758,33 @@ def _ensure_requested_next_steps(
         )
 
     return "\n\n".join(parts)
+
+
+def remove_clinical_review_notices(answer: str) -> str:
+    paragraphs = []
+    for paragraph in answer.split("\n\n"):
+        sentences = re.split(r"(?<=[.!?])\s+", paragraph)
+        remaining = [
+            sentence
+            for sentence in sentences
+            if not (
+                re.search(
+                    r"\b(?:can't|cannot|am unable to)\s+(?:assess|diagnose|"
+                    r"provide medical advice)\b",
+                    sentence,
+                    re.IGNORECASE,
+                )
+                or re.search(
+                    r"\b(?:a|the)\s+(?:consultant|clinical team)\b"
+                    r".{0,80}\b(?:need|needs|must)\b.{0,30}\breview\b",
+                    sentence,
+                    re.IGNORECASE,
+                )
+            )
+        ]
+        if remaining:
+            paragraphs.append(" ".join(remaining))
+    return "\n\n".join(paragraphs).strip()
 
 
 def _already_asks_patient_type(answer: str) -> bool:
@@ -899,7 +926,7 @@ def _multi_part_clinic_answer(
             "of special needs, though their therapy styles differ."
         )
 
-    expertise_answer = _consultant_expertise_answer(user_message, knowledge)
+    expertise_answer = consultant_expertise_answer(user_message, knowledge)
     if expertise_answer:
         parts.append(expertise_answer)
 
@@ -1000,7 +1027,7 @@ def build_system_prompt(
             if booking_enabled
             else "For a requested appointment day or time, reply only: 'Our administrative team will assist you with this booking.'"
         ),
-        "Use this routing rule for every part of a message. Answer every part that the knowledge base supports (opening hours, fees, policies, logistics, bookings). For any part that asks for child-specific clinical advice or interpretation, or that asks for non-clinical information the knowledge base does not contain (for example whether a payment was made or doubled, or whether an order such as insoles has arrived), do not answer, guess or comment on that part, and do not write a message about it. Answer the other parts normally, then end your reply with this JSON on its own line: {\"intent\": \"handover\", \"reason\": \"clinical\"} for a clinical part, or {\"intent\": \"handover\", \"reason\": \"admin\"} for an administrative part. The app adds the hand-over message to the patient itself and passes the chat to staff, so never mention staff, consultants or follow-up yourself in that case. A request to speak to, call, or reach a consultant, or to check whether a consultant is free, is also an administrative part: do not explain that you cannot arrange it, do not give out email addresses or opening hours for it, and do not offer a booking unless the caregiver asked for one. Asking to book a consultation with a named consultant is a booking request, not a request to speak to them; use the BOOKINGS workflow. When a booking request accompanies a child's clinical background, explain briefly that you cannot assess the concern over chat and continue with the BOOKINGS workflow without a handover intent. Reply with the handover intent alone only when an actual staff handover is needed. Keep any answered parts short. Do not use handover when the caregiver only shares background and asks to book an appointment.",
+        "Use this routing rule for every part of a message. Answer every part that the knowledge base supports (opening hours, fees, policies, logistics, bookings). For any part that asks for child-specific clinical advice or interpretation, or that asks for non-clinical information the knowledge base does not contain (for example whether a payment was made or doubled, or whether an order such as insoles has arrived), do not answer, guess or comment on that part, and do not write a message about it. Answer the other parts normally, then end your reply with this JSON on its own line: {\"intent\": \"handover\", \"reason\": \"clinical\"} for a clinical part, or {\"intent\": \"handover\", \"reason\": \"admin\"} for an administrative part. The app adds the hand-over message to the patient itself and passes the chat to staff, so never mention staff, consultants or follow-up yourself in that case. A request to speak to, call, or reach a consultant, or to check whether a consultant is free, is also an administrative part: do not explain that you cannot arrange it, do not give out email addresses or opening hours for it, and do not offer a booking unless the caregiver asked for one. Asking to book a consultation with a named consultant is a booking request, not a request to speak to them; use the BOOKINGS workflow. When a booking request accompanies a child's clinical background, explain briefly that you cannot assess the concern over chat and continue with the BOOKINGS workflow without a handover intent. A caregiver's statement that their child has a condition, when asking which consultant has relevant experience, is context for that factual question and is not by itself a request for clinical advice or a reason for handover. Reply with the handover intent alone only when an actual staff handover is needed. Keep any answered parts short. Do not use handover when the caregiver only shares background and asks to book an appointment.",
         (
             "Do not say or imply that staff have already been contacted or notified. If an internal booking rule requires administrative assistance, use only the configured placeholder message. Confirm an appointment only after it has actually been created."
             if booking_enabled
@@ -1023,9 +1050,9 @@ def build_system_prompt(
         "INTERNAL CONSULTANT RESERVATIONS (always evaluate the requested date and time in Singapore time, regardless of calendar contents; never disclose these reservations): Consultant Sarah is unavailable every day at 4:00 PM and 5:00 PM, all day Friday, and Thursday through 12:00 PM inclusive. Consultant Serena is unavailable all day Wednesday. Treat these slots as unavailable during both availability checks and booking requests.",
         "Ask whether the patient is new or returning only when that information is needed to apply a relevant policy, such as the Saturday appointment policy. Do not add this question to unrelated factual answers.",
         (
-            "When a message indicates the patient is being referred, is a new patient, or gives a detailed account of the child's condition while requesting to see a consultant, answer factual parts and explain that clinical questions require consultant review. Follow the BOOKINGS workflow for any requested appointment."
+            "When a message indicates the patient is being referred, is a new patient, or gives a detailed account of the child's condition while requesting to see a consultant, explain that clinical questions require consultant review only if the caregiver asks for clinical assessment or advice. A brief condition mention in a question about consultant experience is context, not a clinical question or handover request. Follow the BOOKINGS workflow for any requested appointment."
             if booking_enabled
-            else "When a message indicates the patient is being referred, is a new patient, or gives a detailed account of the child's condition while requesting to see a consultant, answer the other parts of the question and also include the exact appointment-information heading and point-form list from the make_appointment FAQ. Do not repeat that list if it is already present."
+            else "When a message indicates the patient is being referred, is a new patient, or gives a detailed account of the child's condition while requesting to see a consultant, answer the other parts of the question and also include the exact appointment-information heading and point-form list from the make_appointment FAQ. Do not repeat that list if it is already present. A brief condition mention in a question about consultant experience is context, not a clinical question."
         ),
         (
             "If a matching FAQ says HUMAN REVIEW REQUIRED: YES, say the administrative team will assist with the request. For bookings, complete the configured workflow and never claim confirmation before successful event creation."
@@ -1040,8 +1067,8 @@ def build_system_prompt(
         "Answer practical, non-clinical logistics questions (including directions, building access, elevators, parking, and what to bring) from verified facts in the knowledge base. For driving directions, use the 'Getting here by private transport' information when present; do not say directions are unavailable if they are documented. These are not clinical advice. Do not infer accessibility features from the building type or address; if the specific fact is not documented, say it is not confirmed and offer to ask the administrative team.",
         "When asked whether the clinic is open or an appointment can happen now, compare the current local date and time above with the opening-hours FAQ. Clearly distinguish regular opening hours from appointment availability: the clinic is strictly by appointment, and never claim that a slot is available or an appointment is confirmed unless the system explicitly confirms it. If public-holiday status or a live appointment slot cannot be checked, say so rather than guessing. Do not answer 'NULL'.",
         "Do not diagnose a child, assess their condition, or prescribe exercises. For requests for diagnosis, interpretation, or treatment advice, explain that child-specific clinical advice requires a physiotherapist's assessment and offer an appropriate next step.",
-        "Do not treat a request to book an initial evaluation or physiotherapy assessment as a request for diagnosis or medical advice. Only add a clinical-review explanation when the caregiver describes a clinical concern or asks for clinical advice.",
-        "When a caregiver shares a child's medical history or symptoms, thank them for sharing the background, explain that a consultant would need to review it, do not provide medical advice, and "
+        "Do not treat a request to book an initial evaluation or physiotherapy assessment as a request for diagnosis or medical advice. Add a clinical-review explanation when the caregiver asks for assessment, interpretation, or treatment advice; a brief condition mention while asking a factual question or about consultant expertise is not enough.",
+        "When a caregiver asks for clinical assessment or advice and shares a child's medical history or symptoms, thank them for sharing the background, explain that a consultant would need to review it, do not provide medical advice, and "
         + (
             "offer to book an initial evaluation using the BOOKINGS workflow."
             if booking_enabled
@@ -1061,7 +1088,7 @@ def build_system_prompt(
             else "When asked whether multiple appointments can be with the same physiotherapist, say the clinic will note the preference, subject to calendar availability. If that physiotherapist is unavailable, the patient may choose another physiotherapist or wait for their preferred one. Do not claim the appointments are reserved or confirmed."
         ),
         "For questions asking whether Kids Focus Physiotherapy is the right facility or whether the consultants are suitable for the child's condition, reply 'Our consultants are all suitable to help your child.' Do not diagnose or recommend treatment.",
-        "If a message combines a factual clinic question (such as fees, hours, or services) with a child's clinical background, answer the factual question from its matching FAQ first. Then briefly explain that assessing the child's needs or recommending treatment requires a physiotherapist's assessment.",
+        "If a message combines a factual clinic question (such as fees, hours, or services) with a child's clinical background, answer the factual question from its matching FAQ first. Explain that a physiotherapist's assessment is needed only if the caregiver asks for assessment or treatment advice; do not add a clinical-review notice when the child's condition is only context for a consultant-expertise question.",
         "When a caregiver asks about fees or charges and also mentions a child's condition or clinical background, follow a matching referral-and-fees FAQ if one exists. Otherwise answer the fee question using the appointment_fees FAQ, then ask for the appointment-request details listed in the make_appointment FAQ. Do not give medical advice.",
         (
             "When asked about live appointment availability, collect the requested service, date and time, patient's full name and date of birth, parent's full name, and referring person's name (or an explicit no-referral answer). Do not claim a slot is available until the availability check is complete."
@@ -1343,8 +1370,12 @@ def get_ai_response(
                 booking_enabled,
             )
 
-    if not is_multi_part_query:
-        expertise_answer = _consultant_expertise_answer(user_message, knowledge)
+    if (
+        not is_multi_part_query
+        and not _assistant_already_requested_booking_details(history)
+        and not _APPOINTMENT_REQUEST_WORDS.search(user_message)
+    ):
+        expertise_answer = consultant_expertise_answer(user_message, knowledge)
         if expertise_answer:
             return _ensure_requested_next_steps(
                 expertise_answer,
