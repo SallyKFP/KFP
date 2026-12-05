@@ -7,7 +7,9 @@ import re
 logger = logging.getLogger(__name__)
 
 HANDOVER_PLACEHOLDER = (
-    "This needs review by our team. Please leave any additional details here."
+    "Thanks for your message. I've flagged this for our team to review. "
+    "If there's anything else you'd like us to know, please feel free to send it here. "
+    "Thank you for your patience."
 )
 HANDOVER_PAUSE_FAILURE_REPLY = (
     "I couldn't route this to our team just now. Please contact the clinic directly."
