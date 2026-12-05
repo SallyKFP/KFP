@@ -1,15 +1,41 @@
 """Hand a chat over to staff when part of a patient's message needs a human."""
 
+import asyncio
+import logging
 import re
 
-# Sent after the answerable parts of the patient's message. Edit this wording to change
-# what patients see when their question needs a consultant or the administrative team.
+logger = logging.getLogger(__name__)
+
 HANDOVER_PLACEHOLDER = (
-    "Our consultants are with patients at the moment. "
-    "Please leave your message here and our team will get back to you."
+    "This needs review by our team. Please leave any additional details here."
+)
+HANDOVER_PAUSE_FAILURE_REPLY = (
+    "I couldn't route this to our team just now. Please contact the clinic directly."
+)
+BOOKING_HANDOVER_REPLY = (
+    "This booking needs review by our administrative team. "
+    "Please leave any additional details here."
 )
 
 HANDOVER_REASONS = {"clinical", "admin"}
+
+_ADMIN_HANDOVER_PROMISE = re.compile(
+    r"\b(?:administrative|admin) team\b[^.!?\n]{0,120}"
+    r"\b(?:will|can|could|may|would|must|should|needs? to|has to|"
+    r"is available to)\b[^.!?\n]{0,60}"
+    r"\b(?:assist|help|review|check|handle|follow up|contact|confirm|arrange)\b",
+    re.IGNORECASE,
+)
+
+
+class StaffHandoverRequired(ValueError):
+    """A valid request needs staff rather than an automated booking attempt."""
+
+
+def has_admin_handover_promise(text: str) -> bool:
+    """Return whether a reply promises that staff will act on the request."""
+    return bool(_ADMIN_HANDOVER_PROMISE.search(text or ""))
+
 
 _CONSULTATION_REQUEST = re.compile(
     r"\b(?:would like|want|need|hope|request)\b.{0,40}"
@@ -31,6 +57,36 @@ def is_consultation_booking_request(text: str) -> bool:
 def compose_handover_reply(visible_text: str) -> str:
     """Answerable parts first, then the placeholder for the part Sally cannot answer."""
     visible_text = (visible_text or "").strip()
+    visible_text = re.sub(
+        r"(?i)(?:^|(?<=[.!?])\s+)[^.!?\n]*(?:administrative|admin) team"
+        r"[^.!?\n]*(?:assist|help|review|check|handle|contact|follow up)"
+        r"[^.!?\n]*[.!?]?",
+        "",
+        visible_text,
+    ).strip()
     if not visible_text:
         return HANDOVER_PLACEHOLDER
     return f"{visible_text}\n\n{HANDOVER_PLACEHOLDER}"
+
+
+async def pause_dashboard_for_handover(
+    dashboard_store,
+    channel: str,
+    contact_id: str,
+    reason: str,
+) -> bool:
+    """Persist the staff handover before telling the patient it is queued."""
+    if dashboard_store is None:
+        logger.error("Cannot hand over chat to staff: dashboard database is unavailable")
+        return False
+    try:
+        await asyncio.to_thread(
+            dashboard_store.pause_for_handover,
+            channel,
+            contact_id,
+            reason,
+        )
+    except Exception:
+        logger.error("Could not save dashboard handover")
+        return False
+    return True

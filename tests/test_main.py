@@ -6,6 +6,8 @@ import re
 import pytest
 from fastapi.testclient import TestClient
 
+from core.handover import HANDOVER_PLACEHOLDER
+
 os.environ.setdefault("ANTHROPIC_API_KEY", "test")
 os.environ.setdefault("WHATSAPP_ACCESS_TOKEN", "test")
 os.environ.setdefault("WHATSAPP_PHONE_NUMBER_ID", "123")
@@ -898,6 +900,42 @@ async def test_consultant_expertise_plus_treatment_advice_still_hands_over(mocke
 
 
 @pytest.mark.asyncio
+async def test_staff_assistance_reply_without_intent_still_pauses_dashboard(mocker):
+    from core.history import InMemoryHistory
+    from core.main import _process_message
+    from core.handover import HANDOVER_PLACEHOLDER
+
+    history = InMemoryHistory()
+    mocker.patch("core.main.HISTORY", history)
+    mocker.patch("core.main.CONFIG", {"modules": {"booking": True}})
+    mocker.patch(
+        "core.main._handle_whatsapp_attendance_confirmation",
+        new_callable=mocker.AsyncMock,
+        return_value=False,
+    )
+    mocker.patch(
+        "core.main.get_ai_response",
+        return_value="Our administrative team will assist you with this booking.",
+    )
+    pause = mocker.patch(
+        "core.main._pause_for_handover",
+        new_callable=mocker.AsyncMock,
+        return_value=True,
+    )
+    send = mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
+
+    await _process_message(
+        "6591234567",
+        "Alright. In that case can I make a booking on 21 Dec 2pm as well",
+    )
+
+    pause.assert_awaited_once_with("whatsapp", "6591234567", "admin")
+    send.assert_awaited_once()
+    assert HANDOVER_PLACEHOLDER in send.call_args.args[1]
+    assert "administrative team will assist" not in send.call_args.args[1]
+
+
+@pytest.mark.asyncio
 async def test_booking_intent_requires_confirmation_prompt_and_explicit_reply(mocker):
     from core.main import _process_message
 
@@ -1730,6 +1768,11 @@ async def test_booking_intent_requires_child_parent_dob_and_referral(mocker):
         },
     })
     mocker.patch("core.main.HISTORY.add")
+    pause = mocker.patch(
+        "core.main._pause_for_handover",
+        new_callable=mocker.AsyncMock,
+        return_value=True,
+    )
     mock_send = mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
     mock_calendar = mocker.MagicMock()
     mocker.patch("core.main._get_calendar_client", return_value=mock_calendar)
@@ -1766,6 +1809,11 @@ async def test_booking_intent_routes_non_singapore_resident_to_admin(mocker):
         },
     })
     mocker.patch("core.main.HISTORY.add")
+    pause = mocker.patch(
+        "core.main._pause_for_handover",
+        new_callable=mocker.AsyncMock,
+        return_value=True,
+    )
     mock_send = mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
     mock_calendar = mocker.MagicMock()
     mocker.patch("core.main._get_calendar_client", return_value=mock_calendar)
@@ -1789,8 +1837,10 @@ async def test_booking_intent_routes_non_singapore_resident_to_admin(mocker):
 
     mock_calendar.create_event.assert_not_called()
     assert mock_send.call_args.args[1] == (
-        "Our administrative team will assist you with this booking."
+        "This booking needs review by our administrative team. "
+        "Please leave any additional details here."
     )
+    pause.assert_awaited_once_with("whatsapp", "6591234567", "admin")
 
 
 @pytest.mark.asyncio
@@ -1807,6 +1857,11 @@ async def test_booking_intent_routes_second_appointment_to_admin(mocker):
         },
     })
     mocker.patch("core.main.HISTORY.add")
+    pause = mocker.patch(
+        "core.main._pause_for_handover",
+        new_callable=mocker.AsyncMock,
+        return_value=True,
+    )
     mock_send = mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
     mock_calendar = mocker.MagicMock()
     mock_calendar.is_slot_available.return_value = True
@@ -1832,8 +1887,10 @@ async def test_booking_intent_routes_second_appointment_to_admin(mocker):
 
     mock_calendar.create_event.assert_not_called()
     assert mock_send.call_args.args[1] == (
-        "Our administrative team will assist you with this booking."
+        "This booking needs review by our administrative team. "
+        "Please leave any additional details here."
     )
+    pause.assert_awaited_once_with("whatsapp", "6591234567", "admin")
 
 
 @pytest.mark.asyncio
@@ -1853,6 +1910,11 @@ async def test_booking_intent_cannot_bypass_saturday_reschedule_handoff(mocker):
     mocker.patch("core.main.HISTORY.get", return_value=[])
     mocker.patch("core.main._get_pending_modification", return_value=None)
     mocker.patch("core.main._conversation_suggests_modification", return_value=True)
+    mocker.patch(
+        "core.main._pause_for_handover",
+        new_callable=mocker.AsyncMock,
+        return_value=True,
+    )
     mock_send = mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
     mock_calendar = mocker.MagicMock()
     mock_calendar.is_slot_available.return_value = True
@@ -1881,7 +1943,8 @@ async def test_booking_intent_cannot_bypass_saturday_reschedule_handoff(mocker):
 
     mock_calendar.delete_event.assert_not_called()
     mock_calendar.create_event.assert_not_called()
-    assert "Saturday appointment changes must be handled" in mock_send.call_args.args[1]
+    assert "Saturday appointments are prepaid at SGD 300" in mock_send.call_args.args[1]
+    assert HANDOVER_PLACEHOLDER in mock_send.call_args.args[1]
 
 
 @pytest.mark.asyncio
@@ -1995,13 +2058,20 @@ async def test_modification_request_routes_saturday_to_admin(mocker):
         "location": "",
     }]
     save_pending = mocker.patch("core.main._save_pending_modification")
+    pause = mocker.patch(
+        "core.main._pause_for_handover",
+        new_callable=mocker.AsyncMock,
+        return_value=True,
+    )
     mock_send = mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
 
     await _handle_modification_request("6591234567", "I can help with that.")
 
     response = mock_send.call_args.args[1]
     assert "prepaid at SGD 300" in response
-    assert "must be handled by the administrative team" in response
+    assert HANDOVER_PLACEHOLDER in response
+    assert "administrative team" not in response
+    pause.assert_awaited_once_with("whatsapp", "6591234567", "admin")
     save_pending.assert_not_called()
 
 
@@ -2012,14 +2082,19 @@ async def test_rescheduling_handoff_clears_pending_state_and_asks_patient_to_con
     mocker.patch("core.main.HISTORY.add")
     delete_modification = mocker.patch("core.main._delete_pending_modification")
     delete_cancellation = mocker.patch("core.main._delete_pending_cancellation")
+    pause = mocker.patch(
+        "core.main._pause_for_handover",
+        new_callable=mocker.AsyncMock,
+        return_value=True,
+    )
     mock_send = mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
 
     await _handle_rescheduling_handoff("6591234567")
 
     delete_modification.assert_called_once_with("6591234567")
     delete_cancellation.assert_called_once_with("6591234567")
-    assert "administrative team can assist" in mock_send.call_args.args[1]
-    assert "Please contact the clinic directly" in mock_send.call_args.args[1]
+    assert HANDOVER_PLACEHOLDER in mock_send.call_args.args[1]
+    pause.assert_awaited_once_with("whatsapp", "6591234567", "admin")
 
 
 def test_provider_retry_of_the_same_message_is_processed_once(mocker, monkeypatch):

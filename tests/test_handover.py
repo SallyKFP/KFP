@@ -1,5 +1,6 @@
 from core.ai import extract_booking_intent
 from core.handover import (
+    HANDOVER_PAUSE_FAILURE_REPLY,
     HANDOVER_PLACEHOLDER,
     compose_handover_reply,
     handover_reason,
@@ -17,12 +18,27 @@ def test_reply_is_only_placeholder_when_nothing_answerable():
     assert compose_handover_reply("  ") == HANDOVER_PLACEHOLDER
 
 
+def test_handover_reply_removes_separate_staff_promises():
+    reply = compose_handover_reply(
+        "The fee is SGD 300. Our administrative team will assist you with this booking."
+    )
+    assert reply == f"The fee is SGD 300.\n\n{HANDOVER_PLACEHOLDER}"
+
+
 def test_handover_intent_is_split_from_visible_text():
     raw = 'We open at 8 am.\n{"intent": "handover", "reason": "clinical"}'
     intent, visible = extract_booking_intent(raw)
     assert intent == {"intent": "handover", "reason": "clinical"}
     assert visible == "We open at 8 am."
     assert handover_reason(intent) == "clinical"
+
+
+def test_staff_assistance_promise_without_json_becomes_admin_handover():
+    raw = "Our administrative team will assist you with this booking."
+    intent, visible = extract_booking_intent(raw)
+
+    assert intent == {"intent": "handover", "reason": "admin"}
+    assert visible == raw
 
 
 def test_unknown_reason_falls_back_to_admin():
@@ -63,3 +79,21 @@ async def test_lookup_with_no_match_hands_over_to_staff(mocker):
     await _handle_appointment_lookup("6591234567")
     assert HANDOVER_PLACEHOLDER in send.call_args.args[1]
     pause.assert_awaited_once_with("whatsapp", "6591234567", "admin")
+
+
+@pytest.mark.asyncio
+async def test_handover_pause_failure_does_not_claim_staff_follow_up(mocker):
+    from core.main import _send_whatsapp_handover
+
+    mocker.patch("core.main._pause_for_handover", new_callable=mocker.AsyncMock, return_value=False)
+    send = mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
+    mocker.patch("core.main.HISTORY.add")
+
+    await _send_whatsapp_handover(
+        "6591234567",
+        "admin",
+        "Our administrative team will assist you with this booking.",
+        append_handover_notice=True,
+    )
+
+    assert send.call_args.args[1] == HANDOVER_PAUSE_FAILURE_REPLY

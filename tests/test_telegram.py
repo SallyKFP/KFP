@@ -7,6 +7,7 @@ import pytz
 from unittest.mock import AsyncMock, MagicMock
 
 import core.telegram as telegram
+from core.handover import StaffHandoverRequired
 from core.telegram import (
     TelegramConflictError,
     _check_telegram_availability,
@@ -1728,7 +1729,7 @@ def test_create_telegram_booking_routes_nonresident_to_admin(monkeypatch):
     calendar = MagicMock()
     monkeypatch.setattr("core.telegram._calendar_client", lambda _config: calendar)
 
-    with pytest.raises(ValueError, match="Our administrative team will assist"):
+    with pytest.raises(StaffHandoverRequired, match="needs review by our administrative team"):
         _create_telegram_booking(
             config,
             12345,

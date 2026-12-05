@@ -20,9 +20,13 @@ from core.ai import (
     load_knowledge,
 )
 from core.handover import (
+    BOOKING_HANDOVER_REPLY,
+    HANDOVER_PAUSE_FAILURE_REPLY,
     compose_handover_reply,
     handover_reason,
     is_consultation_booking_request,
+    pause_dashboard_for_handover,
+    StaffHandoverRequired,
 )
 from core.confirmation import (
     BOOKING_CONFIRMATION_INSTRUCTION,
@@ -175,16 +179,36 @@ async def _sally_should_reply(chat_id: int, contact_label: str | None = None) ->
         return True
 
 
-async def _pause_for_handover(chat_id: int, reason: str) -> None:
-    if _dashboard_store is None:
-        logger.error("Cannot hand over chat to staff: dashboard database is unavailable")
-        return
-    try:
-        await asyncio.to_thread(
-            _dashboard_store.pause_for_handover, "telegram", str(chat_id), reason
-        )
-    except Exception:
-        logger.error('Could not pause chat for staff handover')
+async def _pause_for_handover(chat_id: int, reason: str) -> bool:
+    return await pause_dashboard_for_handover(
+        _dashboard_store,
+        "telegram",
+        str(chat_id),
+        reason,
+    )
+
+
+async def _send_telegram_handover(
+    client: httpx.AsyncClient,
+    token: str,
+    chat_id: int,
+    reason: str,
+    visible_text: str,
+    *,
+    history=None,
+    append_handover_notice: bool = False,
+) -> str:
+    reply = (
+        compose_handover_reply(visible_text)
+        if append_handover_notice
+        else visible_text.strip()
+    )
+    if not await _pause_for_handover(chat_id, reason):
+        reply = HANDOVER_PAUSE_FAILURE_REPLY
+    if history is not None:
+        history.add(str(chat_id), "assistant", reply)
+    await _reply_to_message(client, token, chat_id, reply)
+    return reply
 
 
 async def _reminder_allowed(channel: str, contact_id: str) -> bool:
@@ -476,7 +500,7 @@ def _create_telegram_booking(
         logger.warning(
             "Routing Telegram booking to admin: booking intent reports patient residency outside Singapore"
         )
-        raise ValueError("Our administrative team will assist you with this booking.")
+        raise StaffHandoverRequired(BOOKING_HANDOVER_REPLY)
     normalized_booking_phone = normalize_phone(booking_phone)
     if normalized_booking_phone is None:
         if pending_modification:
@@ -500,7 +524,7 @@ def _create_telegram_booking(
         raise ValueError("Use a valid YYYY-MM-DD date and HH:MM time.") from exc
 
     if booking_date.weekday() == 5:
-        raise ValueError("Our administrative team will assist you with this booking.")
+        raise StaffHandoverRequired(BOOKING_HANDOVER_REPLY)
 
     age_group = patient_age_group(dob, booking_date)
     timezone = pytz.timezone(config.get("client", {}).get("timezone", "UTC"))
@@ -570,7 +594,7 @@ def _create_telegram_booking(
         logger.warning(
             "Routing Telegram booking to admin: matching upcoming patient appointment found"
         )
-        raise ValueError("Our administrative team will assist you with this booking.")
+        raise StaffHandoverRequired(BOOKING_HANDOVER_REPLY)
     slot = Slot(date=booking_date, start_time=start_time, location=location["name"])
     if not slot_available and not calendar.is_slot_available(
         booking_date,
@@ -778,11 +802,19 @@ async def _handle_book_command(
             confirmation = await asyncio.to_thread(
                 _create_telegram_booking, config, chat_id, fields,
             )
+    except StaffHandoverRequired as exc:
+        response_text = str(exc)
+        if not await _pause_for_handover(chat_id, "admin"):
+            response_text = HANDOVER_PAUSE_FAILURE_REPLY
     except ValueError as exc:
         response_text = str(exc)
     except Exception:
         logger.error('Telegram calendar booking failed')
-        response_text = "Our administrative team will assist you with this booking."
+        response_text = (
+            BOOKING_HANDOVER_REPLY
+            if await _pause_for_handover(chat_id, "admin")
+            else HANDOVER_PAUSE_FAILURE_REPLY
+        )
     else:
         response_text = confirmation
     await _reply_to_message(client, token, chat_id, response_text)
@@ -893,9 +925,13 @@ async def _handle_telegram_modification_request(
     elif len(events) == 1:
         event = events[0]
         if event["date"].startswith("Saturday"):
-            response = (
-                "Saturday appointment changes must be handled by the administrative "
-                "team. Please contact the clinic directly."
+            return await _send_telegram_handover(
+                client,
+                token,
+                chat_id,
+                "admin",
+                "Saturday appointment changes must be handled by the administrative team.",
+                append_handover_notice=True,
             )
         else:
             response = await _start_telegram_modification(
@@ -947,9 +983,14 @@ async def _handle_telegram_modification_confirmed(
         else:
             event = events[event_index - 1]
             if event["date"].startswith("Saturday"):
-                response = (
-                    "Saturday appointment changes must be handled by the administrative "
-                    "team. Please contact the clinic directly."
+                _pending_cancellations.pop(chat_id, None)
+                return await _send_telegram_handover(
+                    client,
+                    token,
+                    chat_id,
+                    "admin",
+                    "Saturday appointment changes must be handled by the administrative team.",
+                    append_handover_notice=True,
                 )
             else:
                 response = await _start_telegram_modification(
@@ -997,7 +1038,14 @@ async def _start_telegram_modification(
         )
     except (TypeError, ValueError):
         logger.error('Telegram rescheduling window verification failed')
-        response = "I couldn't verify the rescheduling window. Please contact the clinic directly."
+        return await _send_telegram_handover(
+            client,
+            token,
+            chat_id,
+            "admin",
+            "I couldn't verify the rescheduling window.",
+            append_handover_notice=True,
+        )
     else:
         if needs_mc:
             event["awaiting_mc_confirmation"] = True
@@ -1163,9 +1211,15 @@ async def _handle_update(
                 )
             except (TypeError, ValueError):
                 logger.error('Telegram rescheduling window verification failed')
-                response = "I couldn't verify the rescheduling window. Please contact the clinic directly."
-                history.add(str(user_id), "assistant", response)
-                await _reply_to_message(client, token, chat_id, response)
+                await _send_telegram_handover(
+                    client,
+                    token,
+                    chat_id,
+                    "admin",
+                    "I couldn't verify the rescheduling window.",
+                    history=history,
+                    append_handover_notice=True,
+                )
                 return
             if needs_mc:
                 modification["awaiting_mc_confirmation"] = True
@@ -1428,17 +1482,23 @@ async def _handle_update(
     intent, answer = extract_booking_intent(raw_answer)
     if intent and intent.get("intent") == "handover":
         if (
-            config.get("modules", {}).get("booking")
+            handover_reason(intent) == "clinical"
+            and config.get("modules", {}).get("booking")
             and is_consultation_booking_request(user_text)
             and answer
         ):
             history.add(str(user_id), "assistant", answer)
             await _reply_to_message(client, token, chat_id, answer)
             return
-        reply = compose_handover_reply(answer)
-        history.add(str(user_id), "assistant", reply)
-        await _reply_to_message(client, token, chat_id, reply)
-        await _pause_for_handover(chat_id, handover_reason(intent))
+        await _send_telegram_handover(
+            client,
+            token,
+            chat_id,
+            handover_reason(intent),
+            answer,
+            history=history,
+            append_handover_notice=True,
+        )
         return
     if intent and intent.get("intent") == "booking_draft":
         details = dict(intent)
@@ -1453,9 +1513,15 @@ async def _handle_update(
                 )
             except (TypeError, ValueError):
                 logger.error('Telegram rescheduling window verification failed')
-                response = "I couldn't verify the rescheduling window. Please contact the clinic directly."
-                history.add(str(user_id), "assistant", response)
-                await _reply_to_message(client, token, chat_id, response)
+                await _send_telegram_handover(
+                    client,
+                    token,
+                    chat_id,
+                    "admin",
+                    "I couldn't verify the rescheduling window.",
+                    history=history,
+                    append_handover_notice=True,
+                )
                 return
             if needs_mc:
                 modification["awaiting_mc_confirmation"] = True

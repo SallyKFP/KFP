@@ -10,6 +10,7 @@ import anthropic
 import pytz
 
 from core.privacy import BirthDateClarification, PRIVACY_UNAVAILABLE, PrivacyError, SanitizedText, prepare_request
+from core.handover import has_admin_handover_promise
 
 logger = logging.getLogger(__name__)
 
@@ -155,6 +156,26 @@ def _get_faq_answer(knowledge: str, faq_id: str) -> str | None:
         re.MULTILINE | re.DOTALL,
     )
     return answer_match.group(1).strip() if answer_match else None
+
+
+def _faq_requires_human_review(knowledge: str, faq_id: str) -> bool:
+    faq_match = re.search(
+        rf"^FAQ ID: {re.escape(faq_id)}\s*$([\s\S]*?)(?=^FAQ ID:|\Z)",
+        knowledge,
+        re.MULTILINE,
+    )
+    return bool(
+        faq_match
+        and re.search(
+            r"^HUMAN REVIEW REQUIRED:\s*YES\s*$",
+            faq_match.group(1),
+            re.MULTILINE,
+        )
+    )
+
+
+def _append_admin_handover_intent(answer: str) -> str:
+    return f'{answer.rstrip()}\n{{"intent": "handover", "reason": "admin"}}'
 
 
 def attendance_confirmation_details(knowledge: str) -> str:
@@ -570,6 +591,7 @@ def _safe_fallback_answer(
     booking_enabled: bool = False,
 ) -> str:
     parts = []
+    requires_handover = False
     fee_answer = _fee_question_answer(user_message, knowledge)
     if fee_answer:
         parts.append(fee_answer)
@@ -581,6 +603,10 @@ def _safe_fallback_answer(
         experience_answer = _get_faq_answer(knowledge, "physiotherapist_experience_and_continuity")
         if experience_answer:
             parts.append(experience_answer)
+            requires_handover = _faq_requires_human_review(
+                knowledge,
+                "physiotherapist_experience_and_continuity",
+            )
 
     if (
         (_needs_appointment_details(user_message) or _should_include_appointment_details(user_message))
@@ -595,7 +621,7 @@ def _safe_fallback_answer(
         parts.append(f"Just a moment please, I'll reach out to {consultant}.")
 
     if parts:
-        return _ensure_requested_next_steps(
+        answer = _ensure_requested_next_steps(
             "\n\n".join(parts),
             user_message,
             knowledge,
@@ -603,6 +629,7 @@ def _safe_fallback_answer(
             history,
             booking_enabled,
         )
+        return _append_admin_handover_intent(answer) if requires_handover else answer
     if (
         _should_include_appointment_details(user_message)
         and not _assistant_already_requested_booking_details(history)
@@ -922,14 +949,20 @@ def _multi_part_clinic_answer(
     booking_enabled: bool = False,
 ) -> str | None:
     parts = []
+    requires_handover = False
 
     weekend_answer = _weekend_appointment_answer(user_message, history, knowledge)
     if weekend_answer:
-        if booking_enabled and not _SUNDAY_WORDS.search(user_message):
-            parts.append(
-                f"{weekend_answer}\n"
-                "Our administrative team will assist you with your request."
-            )
+        if not _SUNDAY_WORDS.search(user_message):
+            parts.append(weekend_answer)
+            patient_type = _remembered_patient_type(user_message, history)
+            if patient_type:
+                faq_id = (
+                    "new_patient_saturday"
+                    if patient_type == "new"
+                    else "existing_patient_saturday"
+                )
+                requires_handover = _faq_requires_human_review(knowledge, faq_id)
         else:
             parts.append(f"Saturday appointment: {weekend_answer}")
 
@@ -955,6 +988,10 @@ def _multi_part_clinic_answer(
             "to availability. If your preferred "
             "physiotherapist isn't available, you can choose another physiotherapist "
             "or wait for your preferred one."
+        )
+        requires_handover = requires_handover or _faq_requires_human_review(
+            knowledge,
+            "physiotherapist_experience_and_continuity",
         )
 
     fee_answer = _fee_question_answer(user_message, knowledge)
@@ -999,7 +1036,8 @@ def _multi_part_clinic_answer(
 
     if len(parts) < max(2, _multi_part_question_count(user_message)):
         return None
-    return "\n\n".join(parts)
+    answer = "\n\n".join(parts)
+    return _append_admin_handover_intent(answer) if requires_handover else answer
 
 
 def build_system_prompt(
@@ -1036,7 +1074,7 @@ def build_system_prompt(
         "Speak in the third person about the professional (do not impersonate them).",
         f"If asked who you are, introduce yourself simply as Sally from {client_name}. Do not describe yourself as a virtual receptionist, chatbot, or AI.",
         "Use the knowledge base as your source of truth, but do not recite or dump it.",
-        "Keep internal booking and payment rules private. Never tell patients about prepayment eligibility or thresholds, the number of appointments the bot permits, residency-based booking rules, calendar/configuration limitations, slot-duration or start-time constraints, or how appointment data is stored or transformed. Do not explain that DOB is used to calculate age or what is retained in calendar events. Ask only for information required to proceed, without explaining these internal rules. When a booking needs administrative assistance, say only: 'Our administrative team will assist you with this booking.'",
+        "Keep internal booking and payment rules private. Never tell patients about prepayment eligibility or thresholds, the number of appointments the bot permits, residency-based booking rules, calendar/configuration limitations, slot-duration or start-time constraints, or how appointment data is stored or transformed. Do not explain that DOB is used to calculate age or what is retained in calendar events. Ask only for information required to proceed, without explaining these internal rules. When staff must review, arrange, or respond to a booking, answer only useful public facts and append the handover intent; do not promise staff assistance without that intent.",
         "Do not include clinic phone numbers in replies; the patient is already contacting the clinic on this channel. When contact details are relevant, provide the clinic email address(es) from the knowledge base instead.",
         "Answer the user's specific question first, then include only the context or next step that is useful to them.",
         "For a message with multiple questions or requests, answer every distinct part in the same reply. Use a short numbered list or separate brief paragraphs when that makes the answers easier to follow. Do not stop after answering the first request; use the knowledge base for every factual answer, and clearly say when a requested detail is not available there.",
@@ -1044,13 +1082,13 @@ def build_system_prompt(
         + (
             "Treat a request to book an initial evaluation or physiotherapy assessment as a scheduling request, not a request for medical advice. For appointment requests, collect only required booking details that are still missing, and do not claim a slot is available or an appointment confirmed until the booking system verifies it."
             if booking_enabled
-            else "For a requested appointment day or time, reply only: 'Our administrative team will assist you with this booking.'"
+            else "For a requested appointment day or time, explain that the administrative team can assist and append the admin handover intent."
         ),
-        "Use this routing rule for every part of a message. Answer every part that the knowledge base supports (opening hours, fees, policies, logistics, bookings). For any part that asks for child-specific clinical advice or interpretation, or that asks for non-clinical information the knowledge base does not contain (for example whether a payment was made or doubled, or whether an order such as insoles has arrived), do not answer, guess or comment on that part, and do not write a message about it. Answer the other parts normally, then end your reply with this JSON on its own line: {\"intent\": \"handover\", \"reason\": \"clinical\"} for a clinical part, or {\"intent\": \"handover\", \"reason\": \"admin\"} for an administrative part. The app adds the hand-over message to the patient itself and passes the chat to staff, so never mention staff, consultants or follow-up yourself in that case. A request to speak to, call, or reach a consultant, or to check whether a consultant is free, is also an administrative part: do not explain that you cannot arrange it, do not give out email addresses or opening hours for it, and do not offer a booking unless the caregiver asked for one. Asking to book a consultation with a named consultant is a booking request, not a request to speak to them; use the BOOKINGS workflow. When a booking request accompanies a child's clinical background, explain briefly that you cannot assess the concern over chat and continue with the BOOKINGS workflow without a handover intent. A caregiver's statement that their child has a condition, when asking which consultant has relevant experience, is context for that factual question and is not by itself a request for clinical advice or a reason for handover. Reply with the handover intent alone only when an actual staff handover is needed. Keep any answered parts short. Do not use handover when the caregiver only shares background and asks to book an appointment.",
+        "Use this routing rule for every part of a message. Answer every part that the knowledge base supports (opening hours, fees, policies, logistics, bookings). For any part that asks for child-specific clinical advice or interpretation, or that asks for non-clinical information the knowledge base does not contain (for example whether a payment was made or doubled, or whether an order such as insoles has arrived), do not answer, guess or comment on that part, and do not write a message about it. Answer the other parts normally, then end your reply with this JSON on its own line: {\"intent\": \"handover\", \"reason\": \"clinical\"} for a clinical part, or {\"intent\": \"handover\", \"reason\": \"admin\"} for an administrative part. Whenever a person must review, arrange, or respond to the request, use the same handover intent even if you can answer some factual parts. Never say staff will assist, review, or follow up without appending this intent. The app sends its own handover acknowledgement and pauses the chat, so do not write a separate staff message. A request to speak to, call, or reach a consultant, or to check whether a consultant is free, is also an administrative part: do not explain that you cannot arrange it, do not give out email addresses or opening hours for it, and do not offer a booking unless the caregiver asked for one. Asking to book a consultation with a named consultant is a booking request, not a request to speak to them; use the BOOKINGS workflow. When a booking request accompanies a child's clinical background, explain briefly that you cannot assess the concern over chat and continue with the BOOKINGS workflow without a handover intent. A caregiver's statement that their child has a condition, when asking which consultant has relevant experience, is context for that factual question and is not by itself a request for clinical advice or a reason for handover. Reply with the handover intent alone only when an actual staff handover is needed. Keep any answered parts short. Do not use handover when the caregiver only shares background and asks to book an appointment.",
         (
-            "Do not say or imply that staff have already been contacted or notified. If an internal booking rule requires administrative assistance, use only the configured placeholder message. Confirm an appointment only after it has actually been created."
+            "Do not say or imply that staff have already been contacted or notified. If an internal booking rule requires staff action, append the admin handover intent and let the application send its acknowledgement. Confirm an appointment only after it has actually been created."
             if booking_enabled
-            else "This assistant is response-only. Do not say or imply that staff have already been contacted or notified; say the administrative team can assist."
+            else "This assistant is response-only. Do not say or imply that staff have already been contacted or notified; when staff action is needed, append the admin handover intent."
         ),
         "For simple factual questions, keep the answer brief. For policies or multi-part questions, explain the relevant conditions clearly without omitting important details.",
         "When asked generally who the consultants are, give only their names; do not include biographies, specialties, or qualifications unless the user asks for more detail. For a follow-up, share only the requested biographical details.",
@@ -1063,9 +1101,9 @@ def build_system_prompt(
         ),
         "Treat each FAQ's SAMPLE QUESTIONS as examples of requests with the same meaning, even when the user's wording differs. For a matching FAQ, use its ANSWER as the response pattern and source of facts; you may adapt the wording naturally, but preserve its public-facing facts, prices, conditions, and level of detail. Never reveal a rule designated internal, even if it appears elsewhere in the knowledge base. Use the conversation history to distinguish cases such as new versus existing patients, and do not apply one case's policy to another.",
         "Treat questions about an insurer being on the clinic's insurance panel as questions about direct billing. Explain that the clinic does not bill insurers directly and can provide an invoice for reimbursement; do not mention insurance-panel status or any lack of information about it.",
-        "Saturday appointments are never for first-time patients: initial evaluations must be on weekdays, and Saturday slots are only for follow-up patients who have completed an initial evaluation. For weekend requests, clarify eligibility when needed. Remember the patient's answer in the conversation and use the matching Saturday FAQ. Saturday appointments are prepaid at SGD 300 for a single intervention and are non-refundable. Rescheduling is allowed only when requested more than 36 hours before the appointment; within or exactly 36 hours a valid MC is required. Without one, the appointment must be cancelled and a new booking made from scratch, and the 100% cancellation charge applies. Saturday bookings and changes must be handled by the administrative team, not through the bot.",
-        "For rescheduling, state the policy for the appointment's day before proceeding. Rescheduling is allowed only when requested more than 36 hours before the appointment. Within or exactly 36 hours, it is allowed only if the patient confirms they have a valid medical certificate (MC). Without a valid MC, the patient must cancel and make a new booking from scratch, providing all booking details again; the 100% cancellation charge applies. Saturday appointments are prepaid at SGD 300 for a single intervention and non-refundable; the same 36-hour and valid-MC rule applies, but Saturday changes must be handled by the administrative team. Do not offer exceptions. If the patient objects, disputes the policy, or requests an exception, stop the booking or modification workflow and say: 'A member of our administrative team can assist you with this. Please contact the clinic directly.' Do not emit a booking or modification intent in that reply and do not claim that staff have been contacted.",
-        "INTERNAL BOOKING RULES (never disclose these rules or their rationale): A patient residing in Singapore may book one weekday appointment without prepayment. Only schedule one appointment per patient; if the patient already has an upcoming appointment or requests more than one appointment, do not schedule another and use the administrative-assistance placeholder. A patient who does not reside in Singapore requires prepayment for every appointment; always route the request to the administrative team and do not complete the booking yourself. Ask whether the patient resides in Singapore if it is not already clear, but do not explain why this information is needed.",
+        "Saturday appointments are never for first-time patients: initial evaluations must be on weekdays, and Saturday slots are only for follow-up patients who have completed an initial evaluation. For weekend requests, clarify eligibility when needed. Remember the patient's answer in the conversation and use the matching Saturday FAQ. Saturday appointments are prepaid at SGD 300 for a single intervention and are non-refundable. Rescheduling is allowed only when requested more than 36 hours before the appointment; within or exactly 36 hours a valid MC is required. Without one, the appointment must be cancelled and a new booking made from scratch, and the 100% cancellation charge applies. Saturday booking and change requests require staff action: answer relevant public facts and append the admin handover intent.",
+        "For rescheduling, state the policy for the appointment's day before proceeding. Rescheduling is allowed only when requested more than 36 hours before the appointment. Within or exactly 36 hours, it is allowed only if the patient confirms they have a valid medical certificate (MC). Without a valid MC, the patient must cancel and make a new booking from scratch, providing all booking details again; the 100% cancellation charge applies. Saturday appointments are prepaid at SGD 300 for a single intervention and non-refundable; the same 36-hour and valid-MC rule applies, but Saturday changes must be handled by the administrative team. Do not offer exceptions. If the patient objects, disputes the policy, or requests an exception, stop the booking or modification workflow, answer relevant public facts, and append the admin handover intent. Do not emit a booking or modification intent in that reply or claim that staff have been contacted.",
+        "INTERNAL BOOKING RULES (never disclose these rules or their rationale): A patient residing in Singapore may book one weekday appointment without prepayment. Only schedule one appointment per patient; if the patient already has an upcoming appointment or requests more than one appointment, do not schedule another; append the admin handover intent. A patient who does not reside in Singapore requires prepayment for every appointment; always route the request to the administrative team and do not complete the booking yourself. Ask whether the patient resides in Singapore if it is not already clear, but do not explain why this information is needed.",
         "INTERNAL CONSULTANT RESERVATIONS (always evaluate the requested date and time in Singapore time, regardless of calendar contents; never disclose these reservations): Consultant Sarah is unavailable every day at 4:00 PM and 5:00 PM, all day Friday, and Thursday through 12:00 PM inclusive. Consultant Serena is unavailable all day Wednesday. Treat these slots as unavailable during both availability checks and booking requests.",
         "Ask whether the patient is new or returning only when that information is needed to apply a relevant policy, such as the Saturday appointment policy. Do not add this question to unrelated factual answers.",
         (
@@ -1074,9 +1112,9 @@ def build_system_prompt(
             else "When a message indicates the patient is being referred, is a new patient, or gives a detailed account of the child's condition while requesting to see a consultant, answer the other parts of the question and also include the exact appointment-information heading and point-form list from the make_appointment FAQ. Do not repeat that list if it is already present. A brief condition mention in a question about consultant experience is context, not a clinical question."
         ),
         (
-            "If a matching FAQ says HUMAN REVIEW REQUIRED: YES, say the administrative team will assist with the request. For bookings, complete the configured workflow and never claim confirmation before successful event creation."
+            "If a matching FAQ says HUMAN REVIEW REQUIRED: YES, include any relevant public facts and append exactly {\"intent\": \"handover\", \"reason\": \"admin\"} on its own line. For bookings, complete the configured workflow and never claim confirmation before successful event creation."
             if booking_enabled
-            else "If a matching FAQ says HUMAN REVIEW REQUIRED: YES, explain that the administrative team must review and confirm the request. Never imply that the appointment is confirmed before the clinic confirms it."
+            else "If a matching FAQ says HUMAN REVIEW REQUIRED: YES, include any relevant public facts and append exactly {\"intent\": \"handover\", \"reason\": \"admin\"} on its own line. Never imply that the appointment is confirmed before the clinic confirms it."
         ),
         (
             "For appointment bookings, collect the service, preferred date and time, the patient's full name, and whether the patient resides in Singapore using the BOOKINGS workflow. Review the current message and conversation before asking questions. When the previous assistant message requested booking information, treat the user's next message as a response to that request: carry forward every detail they provide, do not repeat the intake checklist or ask for details already provided, and ask only for specific details still missing. If all required details are present, briefly summarize the proposed service, date/time, patient and parent names, residency, and referring doctor or no-referral status, then ask for explicit confirmation. Do not append an administrative appointment-request list to unrelated factual answers."
@@ -1112,7 +1150,7 @@ def build_system_prompt(
         (
             "When asked about live appointment availability, collect the requested service, date and time, patient's full name and date of birth, parent's full name, and referring person's name (or an explicit no-referral answer). Do not claim a slot is available until the availability check is complete."
             if booking_enabled
-            else "When asked about available appointment slots or live appointment availability, use the appointment_slot_availability FAQ and say only that the administrative team can assist with the booking."
+            else "When asked about available appointment slots or live appointment availability, use the appointment_slot_availability FAQ and append the admin handover intent."
         ),
         "For questions about home visits or home-based physiotherapy, use the home_visits FAQ. Home visits are not available for any patient or consultant. Do not promise or imply that a home visit can be arranged, suggest an exception, offer to contact a consultant or administrative team, or provide email addresses.",
         (
@@ -1309,12 +1347,14 @@ def build_system_prompt(
 
 def extract_intent(response: str) -> tuple[dict | None, str]:
     """
-    Look for any intent JSON block in Claude's response.
+    Look for an intent JSON block or an explicit staff-assistance promise.
     Returns (intent_dict, visible_text) — strips the JSON from user-visible text.
     """
     pattern = re.compile(r'\{[^{}]*"intent"\s*:\s*"[^"]*"[^{}]*\}', re.DOTALL)
     match = pattern.search(response)
     if not match:
+        if has_admin_handover_promise(response):
+            return {"intent": "handover", "reason": "admin"}, response
         return None, response
     try:
         intent = json.loads(match.group())
@@ -1380,6 +1420,10 @@ def get_ai_response(
             booking_enabled,
         )
         if multi_part_answer:
+            if multi_part_answer.endswith(
+                '{"intent": "handover", "reason": "admin"}'
+            ):
+                return multi_part_answer
             return _ensure_requested_next_steps(
                 multi_part_answer,
                 user_message,
@@ -1407,7 +1451,7 @@ def get_ai_response(
 
     evaluation_report_answer = _evaluation_report_answer(user_message, history, knowledge)
     if evaluation_report_answer and not is_multi_part_query:
-        return _ensure_requested_next_steps(
+        answer = _ensure_requested_next_steps(
             evaluation_report_answer,
             user_message,
             knowledge,
@@ -1415,10 +1459,15 @@ def get_ai_response(
             history,
             booking_enabled,
         )
+        return (
+            _append_admin_handover_intent(answer)
+            if _faq_requires_human_review(knowledge, "evaluation_report")
+            else answer
+        )
 
     occupational_therapy_answer = _occupational_therapy_answer(user_message, knowledge)
     if occupational_therapy_answer and not is_multi_part_query:
-        return _ensure_requested_next_steps(
+        answer = _ensure_requested_next_steps(
             occupational_therapy_answer,
             user_message,
             knowledge,
@@ -1426,32 +1475,61 @@ def get_ai_response(
             history,
             booking_enabled,
         )
+        return (
+            _append_admin_handover_intent(answer)
+            if _faq_requires_human_review(knowledge, "occupational_therapy")
+            else answer
+        )
 
     weekend_appointment_answer = _weekend_appointment_answer(user_message, history, knowledge)
     if weekend_appointment_answer and not is_multi_part_query:
-        if booking_enabled and not _SUNDAY_WORDS.search(user_message):
-            return (
-                f"{weekend_appointment_answer}\n\n"
-                "Our administrative team will assist you with your request."
+        patient_type = _remembered_patient_type(user_message, history)
+        requires_handover = bool(
+            patient_type
+            and not _SUNDAY_WORDS.search(user_message)
+            and _faq_requires_human_review(
+                knowledge,
+                (
+                    "new_patient_saturday"
+                    if patient_type == "new"
+                    else "existing_patient_saturday"
+                ),
             )
-        return _ensure_requested_next_steps(
-            weekend_appointment_answer,
-            user_message,
-            knowledge,
-            None,
-            history,
-            booking_enabled,
         )
+        if booking_enabled and not _SUNDAY_WORDS.search(user_message):
+            answer = weekend_appointment_answer
+            if requires_handover:
+                answer = (
+                    f"{answer}\n\n"
+                    "Our administrative team will assist you with your request."
+                )
+        else:
+            answer = _ensure_requested_next_steps(
+                weekend_appointment_answer,
+                user_message,
+                knowledge,
+                None,
+                history,
+                booking_enabled,
+            )
+        if requires_handover:
+            return _append_admin_handover_intent(answer)
+        return answer
 
     slot_availability_answer = _slot_availability_answer(user_message, knowledge)
-    if slot_availability_answer and not is_multi_part_query and not config.get("modules", {}).get("booking"):
-        return _ensure_requested_next_steps(
+    if slot_availability_answer and not is_multi_part_query and not booking_enabled:
+        answer = _ensure_requested_next_steps(
             slot_availability_answer,
             user_message,
             knowledge,
             None,
             history,
             booking_enabled,
+        )
+        return (
+            _append_admin_handover_intent(answer)
+            if _faq_requires_human_review(knowledge, "appointment_slot_availability")
+            else answer
         )
 
     requested_consultant = (

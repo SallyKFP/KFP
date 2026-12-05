@@ -28,9 +28,12 @@ from core.ai import (
 )
 from core.contact_names import format_patient_parent_label
 from core.handover import (
+    BOOKING_HANDOVER_REPLY,
+    HANDOVER_PAUSE_FAILURE_REPLY,
     compose_handover_reply,
     handover_reason,
     is_consultation_booking_request,
+    pause_dashboard_for_handover,
 )
 from core.dashboard_store import DashboardStore, normalize_phone
 from core.confirmation import (
@@ -538,14 +541,31 @@ async def _reminder_allowed(channel: str, contact_id: str) -> bool:
         return False
 
 
-async def _pause_for_handover(channel: str, contact_id: str, reason: str) -> None:
-    if _dashboard_store is None:
-        logger.error("Cannot hand over chat to staff: dashboard database is unavailable")
-        return
-    try:
-        await asyncio.to_thread(_dashboard_store.pause_for_handover, channel, contact_id, reason)
-    except Exception:
-        logger.error('Could not pause chat for staff handover')
+async def _pause_for_handover(channel: str, contact_id: str, reason: str) -> bool:
+    return await pause_dashboard_for_handover(
+        _dashboard_store,
+        channel,
+        contact_id,
+        reason,
+    )
+
+
+async def _send_whatsapp_handover(
+    phone: str,
+    reason: str,
+    visible_text: str,
+    *,
+    append_handover_notice: bool = False,
+) -> None:
+    reply = (
+        compose_handover_reply(visible_text)
+        if append_handover_notice
+        else visible_text.strip()
+    )
+    if not await _pause_for_handover("whatsapp", phone, reason):
+        reply = HANDOVER_PAUSE_FAILURE_REPLY
+    HISTORY.add(phone, "assistant", reply)
+    await WA.send_text(phone, reply)
 
 
 async def _send_scheduled_reminders() -> dict:
@@ -1312,17 +1332,20 @@ async def _process_message(phone: str, user_text: str):
                 await WA.send_text(phone, response)
                 return
         if (
-            CONFIG.get("modules", {}).get("booking")
+            handover_reason(intent) == "clinical"
+            and CONFIG.get("modules", {}).get("booking")
             and is_consultation_booking_request(user_text)
             and visible_response
         ):
             HISTORY.add(phone, "assistant", visible_response)
             await WA.send_text(phone, visible_response)
             return
-        reply = compose_handover_reply(visible_response)
-        HISTORY.add(phone, "assistant", reply)
-        await WA.send_text(phone, reply)
-        await _pause_for_handover("whatsapp", phone, handover_reason(intent))
+        await _send_whatsapp_handover(
+            phone,
+            handover_reason(intent),
+            visible_response,
+            append_handover_notice=True,
+        )
         return
 
     if intent and intent.get("intent") == "booking_draft":
@@ -1338,9 +1361,12 @@ async def _process_message(phone: str, user_text: str):
                 )
             except (TypeError, ValueError):
                 logger.error('Rescheduling window verification failed')
-                response = "I couldn't verify the rescheduling window. Please contact the clinic directly."
-                HISTORY.add(phone, "assistant", response)
-                await WA.send_text(phone, response)
+                await _send_whatsapp_handover(
+                    phone,
+                    "admin",
+                    "I couldn't verify the rescheduling window.",
+                    append_handover_notice=True,
+                )
                 return
         else:
             needs_mc = False
@@ -1580,9 +1606,12 @@ async def _handle_booking_intent(
             needs_mc = _modification_requires_mc(phone, pending_mod)
         except (TypeError, ValueError):
             logger.error('Rescheduling window verification failed')
-            response = "I couldn't verify the rescheduling window. Please contact the clinic directly."
-            HISTORY.add(phone, "assistant", response)
-            await WA.send_text(phone, response)
+            await _send_whatsapp_handover(
+                phone,
+                "admin",
+                "I couldn't verify the rescheduling window.",
+                append_handover_notice=True,
+            )
             return
         if pending_mod.get("awaiting_mc_confirmation") or needs_mc:
             pending_mod["awaiting_mc_confirmation"] = True
@@ -1620,9 +1649,7 @@ async def _handle_booking_intent(
             cal = _get_calendar_client()
     except ValueError as exc:
         logger.warning('Booking calendar selection failed')
-        error_msg = "Our administrative team will assist you with this booking."
-        HISTORY.add(phone, "assistant", error_msg)
-        await WA.send_text(phone, error_msg)
+        await _send_whatsapp_handover(phone, "admin", BOOKING_HANDOVER_REPLY)
         return
     booking_phone = intent.get("booking_phone")
     if pending_mod:
@@ -1648,9 +1675,7 @@ async def _handle_booking_intent(
         return
     intent["booking_phone"] = f"+{normalized_booking_phone}"
     if cal is None and not (consultants and selected_consultant is None):
-        error_msg = "Our administrative team will assist you with this booking."
-        HISTORY.add(phone, "assistant", error_msg)
-        await WA.send_text(phone, error_msg)
+        await _send_whatsapp_handover(phone, "admin", BOOKING_HANDOVER_REPLY)
         return
 
     logger.info("Processing confirmed booking details")
@@ -1659,9 +1684,12 @@ async def _handle_booking_intent(
 
     if not service or not location:
         logger.error('Requested service or location not found')
-        error_msg = "There was a problem processing your booking. Please contact us directly."
-        HISTORY.add(phone, "assistant", error_msg)
-        await WA.send_text(phone, error_msg)
+        await _send_whatsapp_handover(
+            phone,
+            "admin",
+            "There was a problem processing your booking.",
+            append_handover_notice=True,
+        )
         return
 
     required_patient_fields = (
@@ -1695,9 +1723,7 @@ async def _handle_booking_intent(
         logger.warning(
             "Routing WhatsApp booking to admin: booking intent reports patient residency outside Singapore"
         )
-        error_msg = "Our administrative team will assist you with this booking."
-        HISTORY.add(phone, "assistant", error_msg)
-        await WA.send_text(phone, error_msg)
+        await _send_whatsapp_handover(phone, "admin", BOOKING_HANDOVER_REPLY)
         return
     try:
         child_dob = validate_patient_dob(
@@ -1719,9 +1745,7 @@ async def _handle_booking_intent(
         return
 
     if booking_date.weekday() == 5:
-        error_msg = "Our administrative team will assist you with this booking."
-        HISTORY.add(phone, "assistant", error_msg)
-        await WA.send_text(phone, error_msg)
+        await _send_whatsapp_handover(phone, "admin", BOOKING_HANDOVER_REPLY)
         return
 
     age_group = patient_age_group(child_dob, booking_date)
@@ -1815,17 +1839,19 @@ async def _handle_booking_intent(
 
     if pending_mod and pending_mod.get("date", "").startswith("Saturday"):
         _delete_pending_modification(phone)
-        HISTORY.add(phone, "assistant", _SATURDAY_RESCHEDULING_MESSAGE)
-        await WA.send_text(phone, _SATURDAY_RESCHEDULING_MESSAGE)
+        await _send_whatsapp_handover(
+            phone,
+            "admin",
+            _SATURDAY_RESCHEDULING_MESSAGE,
+            append_handover_notice=True,
+        )
         return
 
     if not pending_mod and _patient_has_upcoming_appointment(intent["child_name"]):
         logger.warning(
             "Routing WhatsApp booking to admin: matching upcoming patient appointment found"
         )
-        error_msg = "Our administrative team will assist you with this booking."
-        HISTORY.add(phone, "assistant", error_msg)
-        await WA.send_text(phone, error_msg)
+        await _send_whatsapp_handover(phone, "admin", BOOKING_HANDOVER_REPLY)
         return
 
     if payments_enabled:
@@ -2072,10 +2098,12 @@ async def _handle_appointment_lookup(phone: str):
         await WA.send_text(phone, response)
         return
     if not events:
-        response = compose_handover_reply("I couldn't find an upcoming appointment under this number.")
-        HISTORY.add(phone, "assistant", response)
-        await WA.send_text(phone, response)
-        await _pause_for_handover("whatsapp", phone, "admin")
+        await _send_whatsapp_handover(
+            phone,
+            "admin",
+            "I couldn't find an upcoming appointment under this number.",
+            append_handover_notice=True,
+        )
         return
     lines = []
     for e in events:
@@ -2204,18 +2232,24 @@ async def _start_modification_for_event(
     valid_mc_confirmed: bool = False,
 ) -> None:
     if event["date"].startswith("Saturday"):
-        msg = f"{visible_response}\n\n{_SATURDAY_RESCHEDULING_MESSAGE}"
-        HISTORY.add(phone, "assistant", msg)
-        await WA.send_text(phone, msg)
+        await _send_whatsapp_handover(
+            phone,
+            "admin",
+            f"{visible_response}\n\n{_SATURDAY_RESCHEDULING_MESSAGE}",
+            append_handover_notice=True,
+        )
         return
 
     try:
         needs_mc = not valid_mc_confirmed and _modification_requires_mc(phone, event)
     except (TypeError, ValueError):
         logger.error('Rescheduling window verification failed')
-        msg = "I couldn't verify the rescheduling window. Please contact the clinic directly."
-        HISTORY.add(phone, "assistant", msg)
-        await WA.send_text(phone, msg)
+        await _send_whatsapp_handover(
+            phone,
+            "admin",
+            "I couldn't verify the rescheduling window.",
+            append_handover_notice=True,
+        )
         return
 
     if needs_mc:
@@ -2372,12 +2406,12 @@ async def _handle_rescheduling_handoff(phone: str):
     """Clear pending reschedule state and direct policy disputes to clinic staff."""
     _delete_pending_modification(phone)
     _delete_pending_cancellation(phone)
-    msg = (
-        "I understand. A member of our administrative team can assist you with this. "
-        "Please contact the clinic directly."
+    await _send_whatsapp_handover(
+        phone,
+        "admin",
+        "I understand.",
+        append_handover_notice=True,
     )
-    HISTORY.add(phone, "assistant", msg)
-    await WA.send_text(phone, msg)
 
 
 @app.post("/internal/send-reminders")
