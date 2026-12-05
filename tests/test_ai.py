@@ -13,6 +13,8 @@ from core.ai import (
     extract_booking_intent,
     build_system_prompt,
     get_ai_response,
+    is_past_appointment_lookup_request,
+    parse_month_appointment_lookup,
 )
 
 
@@ -35,6 +37,36 @@ def test_extract_booking_intent_absent():
     intent, visible = extract_booking_intent(response)
     assert intent is None
     assert visible == response
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "When did my son visit in November?",
+        "Can you check my previous appointment?",
+        "What was the date of my last visit?",
+    ],
+)
+def test_past_appointment_lookup_detector(message):
+    assert is_past_appointment_lookup_request(message)
+
+
+def test_past_appointment_lookup_detector_ignores_rescheduling():
+    assert not is_past_appointment_lookup_request(
+        "Can I reschedule my last appointment?"
+    )
+
+
+def test_month_appointment_lookup_parser_detects_past_month_without_year():
+    assert parse_month_appointment_lookup(
+        "How many visits did my son have in November?"
+    ) == {"month": 11, "year": None, "direction": "past"}
+
+
+def test_month_appointment_lookup_parser_detects_future_month_and_year():
+    assert parse_month_appointment_lookup(
+        "How many upcoming appointments do I have in January 2027?"
+    ) == {"month": 1, "year": 2027, "direction": "future"}
 
 
 def test_build_system_prompt_core_only():
@@ -1432,6 +1464,8 @@ def test_build_system_prompt_with_booking():
     assert "booking system successfully creates it" in prompt
     assert "do not repeat the intake checklist" in prompt
     assert "Treat a request to book an initial evaluation or physiotherapy assessment as a scheduling request" in prompt
+    assert "require the patient to specify the year" in prompt
+    assert '"month": 11, "year": 2026' in prompt
     assert "The application handles an exact CONFIRM using its saved pending booking." in prompt
     assert "rescheduling_mc_response" in prompt
     assert "This assistant is response-only" not in prompt

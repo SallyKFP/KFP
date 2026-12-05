@@ -415,3 +415,35 @@ def test_find_events_by_phone_looks_six_months_ahead_and_reads_every_page():
     assert calls[0].kwargs["maxResults"] == 250
     assert "timeMax" in calls[0].kwargs
     assert calls[1].kwargs["pageToken"] == "next"
+
+
+def test_find_past_events_by_phone_searches_six_months_and_returns_newest_first():
+    client, service = make_client()
+    now = datetime.now(client._tz)
+    older_start = (now - timedelta(days=120)).isoformat()
+    recent_start = (now - timedelta(days=30)).isoformat()
+    service.events.return_value.list.return_value.execute.return_value = {
+        "items": [
+            {
+                "id": "older",
+                "summary": "Follow-up - Child (Parent)",
+                "description": "WhatsApp: 6591234567\nPatient: Child",
+                "start": {"dateTime": older_start},
+            },
+            {
+                "id": "recent",
+                "summary": "Initial evaluation - Child (Parent)",
+                "description": "WhatsApp: 6591234567\nPatient: Child",
+                "start": {"dateTime": recent_start},
+            },
+        ]
+    }
+
+    events = client.find_past_events_by_phone("6591234567")
+
+    assert [event["id"] for event in events] == ["recent", "older"]
+    query = service.events.return_value.list.call_args.kwargs
+    query_min = datetime.fromisoformat(query["timeMin"])
+    query_max = datetime.fromisoformat(query["timeMax"])
+    assert query_max - query_min == timedelta(days=183)
+    assert 0 <= (query_max - now).total_seconds() < 1

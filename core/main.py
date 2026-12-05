@@ -23,7 +23,9 @@ from core.ai import (
     extract_booking_intent,
     get_ai_response,
     is_consultant_expertise_question,
+    is_past_appointment_lookup_request,
     load_knowledge,
+    parse_month_appointment_lookup,
     remove_clinical_review_notices,
 )
 from core.contact_names import format_patient_parent_label
@@ -129,6 +131,7 @@ _pending_redis = None
 # In-memory fallback for pending operations (used when Redis is not available)
 _pending_modifications: dict[str, dict] = {}
 _pending_cancellations: dict[str, list[dict]] = {}
+_pending_month_lookups: dict[str, tuple[dict, float]] = {}
 _message_locks: dict[str, float] = {}  # phone -> lock expiry timestamp
 
 # Keywords that indicate the user wants to modify an existing booking
@@ -294,6 +297,42 @@ def _delete_pending_cancellation(phone: str):
         _pending_cancellations.pop(phone, None)
 
 
+def _save_pending_month_lookup(
+    phone: str,
+    month: int,
+    direction: str | None,
+    ttl: int = 600,
+):
+    data = {"month": month, "direction": direction}
+    r = _get_pending_payment_redis()
+    if r:
+        r.setex(f"pending_month_lookup:{phone}", ttl, json_lib.dumps(data))
+    else:
+        import time
+        _pending_month_lookups[phone] = (data, time.monotonic() + ttl)
+
+
+def _get_pending_month_lookup(phone: str) -> dict | None:
+    r = _get_pending_payment_redis()
+    if r:
+        raw = r.get(f"pending_month_lookup:{phone}")
+        return json_lib.loads(raw) if raw else None
+    import time
+    pending = _pending_month_lookups.get(phone)
+    if pending and time.monotonic() < pending[1]:
+        return pending[0]
+    _pending_month_lookups.pop(phone, None)
+    return None
+
+
+def _delete_pending_month_lookup(phone: str):
+    r = _get_pending_payment_redis()
+    if r:
+        r.delete(f"pending_month_lookup:{phone}")
+    else:
+        _pending_month_lookups.pop(phone, None)
+
+
 def _save_pending_payment(phone: str, data: dict, ttl: int = 1800):
     """Store pending payment keyed by phone (used as external_reference in MP)."""
     r = _get_pending_payment_redis()
@@ -406,6 +445,32 @@ def _find_upcoming_events_by_phone(phone: str) -> list[dict]:
         events.extend(matching)
     remember_calendar_events(f"whatsapp:{phone}", events)
     return sorted(events, key=lambda event: event.get("start_datetime", ""))
+
+
+def _find_past_events_by_phone(phone: str) -> list[dict]:
+    events = []
+    consultants = _configured_calendar_consultants()
+    if consultants:
+        calendars = [
+            (consultant["name"], _get_calendar_client(consultant["name"]))
+            for consultant in consultants
+        ]
+    else:
+        calendars = [("", _get_calendar_client())]
+    for consultant_name, calendar in calendars:
+        if calendar is None:
+            continue
+        matching = calendar.find_past_events_by_phone(phone)
+        if consultant_name:
+            for event in matching:
+                event["consultant"] = consultant_name
+        events.extend(matching)
+    remember_calendar_events(f"whatsapp:{phone}", events)
+    return sorted(
+        events,
+        key=lambda event: event.get("start_datetime", ""),
+        reverse=True,
+    )
 
 
 def _patient_has_upcoming_appointment(patient_name: str) -> bool:
@@ -1300,6 +1365,54 @@ async def _process_message(phone: str, user_text: str):
         if await _handle_whatsapp_attendance_confirmation(phone, user_text):
             return
 
+    if (
+        not (booking_prompt or booking_question)
+        and CONFIG.get("modules", {}).get("booking")
+        and not pending_modification
+        and not pending_cancellations
+    ):
+        pending_month_lookup = _get_pending_month_lookup(phone)
+        if pending_month_lookup:
+            year_match = re.fullmatch(r"\s*(\d{4})\s*", user_text)
+            if year_match:
+                _delete_pending_month_lookup(phone)
+                await _handle_month_appointment_lookup(
+                    phone,
+                    pending_month_lookup["month"],
+                    int(year_match.group(1)),
+                    pending_month_lookup.get("direction"),
+                )
+                return
+            _delete_pending_month_lookup(phone)
+
+        month_lookup = parse_month_appointment_lookup(user_text)
+        if month_lookup:
+            year = month_lookup["year"]
+            if year is None:
+                await _prompt_for_month_lookup_year(
+                    phone,
+                    month_lookup["month"],
+                    month_lookup["direction"],
+                )
+            else:
+                await _handle_month_appointment_lookup(
+                    phone,
+                    month_lookup["month"],
+                    year,
+                    month_lookup["direction"],
+                )
+            return
+
+    if (
+        not (booking_prompt or booking_question)
+        and CONFIG.get("modules", {}).get("booking")
+        and not pending_modification
+        and not pending_cancellations
+        and is_past_appointment_lookup_request(user_text)
+    ):
+        await _handle_past_appointment_lookup(phone)
+        return
+
     # Proactively detect modification intent from user text and save pending state
     # This ensures the state survives even if many messages pass before booking_confirmed
     if not booking_prompt and not _get_pending_modification(phone):
@@ -1460,7 +1573,21 @@ async def _process_message(phone: str, user_text: str):
         return
 
     if intent and intent.get("intent") == "appointment_lookup":
-        await _handle_appointment_lookup(phone)
+        await _handle_appointment_lookup_intent(
+            phone,
+            intent,
+            user_text,
+            "future",
+        )
+        return
+
+    if intent and intent.get("intent") == "past_appointment_lookup":
+        await _handle_appointment_lookup_intent(
+            phone,
+            intent,
+            user_text,
+            "past",
+        )
         return
 
     if intent and intent.get("intent") == "availability_range_check":
@@ -2087,6 +2214,45 @@ async def payment_webhook(request: Request):
     return Response(status_code=200)
 
 
+async def _handle_appointment_lookup_intent(
+    phone: str,
+    intent: dict,
+    user_text: str,
+    default_direction: str,
+):
+    month_lookup = parse_month_appointment_lookup(user_text)
+    if month_lookup:
+        month = month_lookup["month"]
+        year = month_lookup["year"]
+        direction = (
+            month_lookup["direction"]
+            or intent.get("direction")
+            or default_direction
+        )
+    elif intent.get("month") is not None:
+        try:
+            month = int(intent["month"])
+            year = int(intent["year"]) if intent.get("year") is not None else None
+        except (TypeError, ValueError):
+            logger.warning("AI returned invalid month-specific appointment lookup values")
+            response = "Please tell me the month and four-digit year you want me to check."
+            HISTORY.add(phone, "assistant", response)
+            await WA.send_text(phone, response)
+            return
+        direction = intent.get("direction") or default_direction
+    elif default_direction == "past":
+        await _handle_past_appointment_lookup(phone)
+        return
+    else:
+        await _handle_appointment_lookup(phone)
+        return
+
+    if year is None:
+        await _prompt_for_month_lookup_year(phone, month, direction)
+        return
+    await _handle_month_appointment_lookup(phone, month, year, direction)
+
+
 async def _handle_appointment_lookup(phone: str):
     """Tell the patient their upcoming appointments, found by their WhatsApp number."""
     try:
@@ -2114,6 +2280,152 @@ async def _handle_appointment_lookup(phone: str):
         response = f"Your next appointment is {lines[0]}."
     else:
         response = "Your upcoming appointments:\n" + "\n".join(f"{i}. {l}" for i, l in enumerate(lines, 1))
+    HISTORY.add(phone, "assistant", response)
+    await WA.send_text(phone, response)
+
+
+def _appointment_month_name(month: int) -> str:
+    return date(2000, month, 1).strftime("%B")
+
+
+def _resolve_month_lookup_direction(
+    month: int,
+    year: int,
+    direction: str | None,
+) -> str:
+    if direction in {"past", "future"}:
+        return direction
+    timezone = pytz.timezone(CONFIG.get("client", {}).get("timezone", "UTC"))
+    now = datetime.now(timezone)
+    requested_month = (year, month)
+    current_month = (now.year, now.month)
+    if requested_month < current_month:
+        return "past"
+    if requested_month > current_month:
+        return "future"
+    return "both"
+
+
+def _find_month_lookup_events_by_phone(phone: str, direction: str) -> list[dict]:
+    if direction == "past":
+        return _find_past_events_by_phone(phone)
+    if direction == "future":
+        return _find_upcoming_events_by_phone(phone)
+    return _find_past_events_by_phone(phone) + _find_upcoming_events_by_phone(phone)
+
+
+async def _prompt_for_month_lookup_year(
+    phone: str,
+    month: int,
+    direction: str | None,
+):
+    _save_pending_month_lookup(phone, month, direction)
+    response = f"Which year do you mean for {_appointment_month_name(month)}?"
+    HISTORY.add(phone, "assistant", response)
+    await WA.send_text(phone, response)
+
+
+async def _handle_month_appointment_lookup(
+    phone: str,
+    month: int,
+    year: int,
+    direction: str | None,
+):
+    try:
+        date(year, month, 1)
+    except ValueError:
+        response = "Please provide a valid month and four-digit year."
+        HISTORY.add(phone, "assistant", response)
+        await WA.send_text(phone, response)
+        return
+
+    try:
+        resolved_direction = _resolve_month_lookup_direction(month, year, direction)
+        events = await asyncio.to_thread(
+            _find_month_lookup_events_by_phone,
+            phone,
+            resolved_direction,
+        )
+    except Exception:
+        logger.error("WhatsApp monthly appointment lookup failed")
+        response = "I couldn't look up those appointments just now. Please try again shortly."
+        HISTORY.add(phone, "assistant", response)
+        await WA.send_text(phone, response)
+        return
+
+    month_key = f"{year:04d}-{month:02d}"
+    matching = [
+        event
+        for event in events
+        if event.get("start_datetime", "").startswith(month_key)
+    ]
+    matching.sort(key=lambda event: event.get("start_datetime", ""))
+    month_name = _appointment_month_name(month)
+    if resolved_direction == "past":
+        category = "past appointment"
+        window = "the previous six months"
+    elif resolved_direction == "future":
+        category = "upcoming appointment"
+        window = "the next six months"
+    else:
+        category = "appointment"
+        window = "the six-month search window"
+
+    count = len(matching)
+    if count == 0:
+        response = (
+            f"I found no {category}s in {month_name} {year} within {window}."
+        )
+    else:
+        plural = "s" if count != 1 else ""
+        lines = []
+        for event in matching:
+            who = f" with {event['consultant']}" if event.get("consultant") else ""
+            where = f" at {event['location']}" if event.get("location") else ""
+            lines.append(
+                f"{event['summary']}: {event['date']} at {event['time']}{who}{where}"
+            )
+        response = (
+            f"I found {count} {category}{plural} in {month_name} {year} "
+            f"within {window}:\n"
+            + "\n".join(f"{index}. {line}" for index, line in enumerate(lines, 1))
+        )
+    HISTORY.add(phone, "assistant", response)
+    await WA.send_text(phone, response)
+
+
+async def _handle_past_appointment_lookup(phone: str):
+    """Tell the patient about past appointments found under their WhatsApp number."""
+    try:
+        events = await asyncio.to_thread(_find_past_events_by_phone, phone)
+    except Exception:
+        logger.error('WhatsApp past appointment lookup failed')
+        response = "I couldn't look up past appointments just now. Please try again shortly."
+        HISTORY.add(phone, "assistant", response)
+        await WA.send_text(phone, response)
+        return
+    if not events:
+        await _send_whatsapp_handover(
+            phone,
+            "admin",
+            "I couldn't find any past appointments under this number in the last six months.",
+            append_handover_notice=True,
+        )
+        return
+    lines = []
+    for event in events:
+        who = f" with {event['consultant']}" if event.get("consultant") else ""
+        where = f" at {event['location']}" if event.get("location") else ""
+        lines.append(
+            f"{event['summary']}: {event['date']} at {event['time']}{who}{where}"
+        )
+    if len(lines) == 1:
+        response = f"Your most recent past appointment was {lines[0]}."
+    else:
+        response = (
+            "Your past appointments in the last six months:\n"
+            + "\n".join(f"{index}. {line}" for index, line in enumerate(lines, 1))
+        )
     HISTORY.add(phone, "assistant", response)
     await WA.send_text(phone, response)
 

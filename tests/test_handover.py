@@ -82,6 +82,40 @@ async def test_lookup_with_no_match_hands_over_to_staff(mocker):
 
 
 @pytest.mark.asyncio
+async def test_past_lookup_with_no_match_hands_over_to_staff(mocker):
+    from core.main import _handle_past_appointment_lookup
+
+    mocker.patch("core.main.HISTORY", mocker.MagicMock())
+    mocker.patch("core.main._find_past_events_by_phone", return_value=[])
+    pause = mocker.patch("core.main._pause_for_handover", new_callable=mocker.AsyncMock)
+    send = mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
+
+    await _handle_past_appointment_lookup("6591234567")
+
+    assert "last six months" in send.call_args.args[1]
+    assert HANDOVER_PLACEHOLDER in send.call_args.args[1]
+    pause.assert_awaited_once_with("whatsapp", "6591234567", "admin")
+
+
+@pytest.mark.asyncio
+async def test_month_lookup_reports_zero_matches_without_handover(mocker):
+    from core.main import _handle_month_appointment_lookup
+
+    mocker.patch("core.main.CONFIG", {"client": {"timezone": "Asia/Singapore"}})
+    mocker.patch("core.main.HISTORY", mocker.MagicMock())
+    mocker.patch("core.main._find_month_lookup_events_by_phone", return_value=[])
+    pause = mocker.patch("core.main._pause_for_handover", new_callable=mocker.AsyncMock)
+    send = mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
+
+    await _handle_month_appointment_lookup("6591234567", 11, 2026, "past")
+
+    assert send.call_args.args[1] == (
+        "I found no past appointments in November 2026 within the previous six months."
+    )
+    pause.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_handover_pause_failure_does_not_claim_staff_follow_up(mocker):
     from core.main import _send_whatsapp_handover
 

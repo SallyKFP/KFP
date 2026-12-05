@@ -298,13 +298,39 @@ class CalendarClient:
     def find_upcoming_events_by_phone(self, phone: str, horizon_days: int = 183) -> list[dict]:
         """Find events in the next ~6 months (all of them, not just the next 10) whose description has this phone number."""
         now_dt = datetime.now(self._tz)
+        return self._find_events_by_phone_in_window(
+            phone,
+            now_dt,
+            now_dt + timedelta(days=horizon_days),
+        )
+
+    def find_past_events_by_phone(self, phone: str, horizon_days: int = 183) -> list[dict]:
+        """Find events in the previous ~6 months whose description has this phone number."""
+        now_dt = datetime.now(self._tz)
+        events = self._find_events_by_phone_in_window(
+            phone,
+            now_dt - timedelta(days=horizon_days),
+            now_dt,
+        )
+        return sorted(
+            events,
+            key=lambda event: event.get("start_datetime", ""),
+            reverse=True,
+        )
+
+    def _find_events_by_phone_in_window(
+        self,
+        phone: str,
+        time_min: datetime,
+        time_max: datetime,
+    ) -> list[dict]:
         items: list[dict] = []
         page_token = None
         while True:
             result = self._service.events().list(
                 calendarId=self._calendar_id,
-                timeMin=now_dt.isoformat(),
-                timeMax=(now_dt + timedelta(days=horizon_days)).isoformat(),
+                timeMin=time_min.isoformat(),
+                timeMax=time_max.isoformat(),
                 maxResults=250,
                 singleEvents=True,
                 orderBy="startTime",

@@ -69,6 +69,56 @@ _APPOINTMENT_REQUEST_WORDS = re.compile(
     r"come in)\b",
     re.IGNORECASE,
 )
+_PAST_APPOINTMENT_LOOKUP_WORDS = re.compile(
+    r"\b(?:when|what|which|look\s+up|find|check)\b.{0,100}"
+    r"\b(?:last|past|previous|prior|earlier)\s+(?:appointment|visit|session)\b"
+    r"|\b(?:when|what|which)\b.{0,100}\b(?:visited|came\s+in|attended)\b"
+    r"|\b(?:when|what|which)\b.{0,40}\b(?:did|was|were)\b.{0,60}\bvisit\b",
+    re.IGNORECASE,
+)
+_APPOINTMENT_ACTION_WORDS = re.compile(
+    r"\b(?:book|booking|schedule|reschedule|change|modify|move|cancel)\b",
+    re.IGNORECASE,
+)
+_MONTH_NAMES = {
+    "january": 1, "jan": 1,
+    "february": 2, "feb": 2,
+    "march": 3, "mar": 3,
+    "april": 4, "apr": 4,
+    "may": 5,
+    "june": 6, "jun": 6,
+    "july": 7, "jul": 7,
+    "august": 8, "aug": 8,
+    "september": 9, "sep": 9, "sept": 9,
+    "october": 10, "oct": 10,
+    "november": 11, "nov": 11,
+    "december": 12, "dec": 12,
+}
+_MONTH_LOOKUP_PATTERN = re.compile(
+    r"\b(?P<month>january|jan|february|feb|march|mar|april|apr|may|"
+    r"june|jun|july|jul|august|aug|september|sept|sep|october|oct|"
+    r"november|nov|december|dec)\b(?:,?\s+(?P<year>20\d{2})\b)?",
+    re.IGNORECASE,
+)
+_MONTH_LOOKUP_TERMS = re.compile(
+    r"\b(?:appointments?|visits?|sessions?)\b",
+    re.IGNORECASE,
+)
+_MONTH_LOOKUP_QUESTION_WORDS = re.compile(
+    r"\b(?:how many|how often|count|number of|when|what|which|check|find|"
+    r"look\s+up|tell me|did|had|have|will|next|upcoming|past|previous|"
+    r"last|earlier)\b",
+    re.IGNORECASE,
+)
+_MONTH_LOOKUP_PAST_WORDS = re.compile(
+    r"\b(?:past|previous|last|earlier|historical|did|had|visited|came|"
+    r"attended|was|were)\b",
+    re.IGNORECASE,
+)
+_MONTH_LOOKUP_FUTURE_WORDS = re.compile(
+    r"\b(?:upcoming|future|next|will|scheduled|do i have|are there)\b",
+    re.IGNORECASE,
+)
 _APPOINTMENT_PREFERENCE_WORDS = re.compile(
     r"\b(prefer(?:red)?|free|available|convenient|work(?:s)? for us|"
     r"monday|tuesday|wednesday|thursday|friday|saturday|sunday|today|"
@@ -511,6 +561,40 @@ def is_consultant_expertise_question(user_message: str) -> bool:
         )
         and not _CLINICAL_ADVICE_REQUEST_WORDS.search(user_message)
     )
+
+
+def is_past_appointment_lookup_request(user_message: str) -> bool:
+    return bool(
+        _PAST_APPOINTMENT_LOOKUP_WORDS.search(user_message)
+        and not _APPOINTMENT_ACTION_WORDS.search(user_message)
+    )
+
+
+def parse_month_appointment_lookup(
+    user_message: str,
+) -> dict[str, int | str | None] | None:
+    month_match = _MONTH_LOOKUP_PATTERN.search(user_message)
+    if (
+        not month_match
+        or not _MONTH_LOOKUP_TERMS.search(user_message)
+        or not (
+            _MONTH_LOOKUP_QUESTION_WORDS.search(user_message)
+            or "?" in user_message
+        )
+        or _APPOINTMENT_ACTION_WORDS.search(user_message)
+    ):
+        return None
+
+    direction = None
+    if _MONTH_LOOKUP_PAST_WORDS.search(user_message):
+        direction = "past"
+    elif _MONTH_LOOKUP_FUTURE_WORDS.search(user_message):
+        direction = "future"
+    return {
+        "month": _MONTH_NAMES[month_match.group("month").casefold()],
+        "year": int(month_match.group("year")) if month_match.group("year") else None,
+        "direction": direction,
+    }
 
 
 def consultant_expertise_answer(user_message: str, knowledge: str) -> str | None:
@@ -1322,7 +1406,12 @@ def build_system_prompt(
             lines += [
                 "",
                 "WHATSAPP APPOINTMENT LOOKUPS:",
-                "When a patient asks when their or their child's next or upcoming appointment is, treat it as an appointment lookup, not a booking or availability check. This overrides any FAQ that asks for names or a contact number: do not ask for any details, because the app already knows the sender's WhatsApp number. Briefly say you are checking and append exactly this intent: "
+                "For a month-specific appointment lookup, require the patient to specify the year. If the year is missing, ask which year they mean and do not append a lookup intent yet. If provided, include numeric month, year, and direction in the appropriate intent: "
+                '{"intent": "appointment_lookup", "month": 11, "year": 2026, "direction": "future"} '
+                'or {"intent": "past_appointment_lookup", "month": 11, "year": 2026, "direction": "past"}. '
+                "The app will count matching visits and list each date and time within its six-month search window.",
+                "When a patient asks about past visits generally, without a specific month, append exactly {\"intent\": \"past_appointment_lookup\"} and do not invent an email instruction or ask for names or phone numbers. The app searches the previous six months of calendar events using the sender's WhatsApp number and returns matching visits.",
+                "When a patient asks when their or their child's next or upcoming appointment is generally, without a specific month, treat it as an appointment lookup, not a booking or availability check. This overrides any FAQ that asks for names or a contact number: do not ask for any details, because the app already knows the sender's WhatsApp number. Briefly say you are checking and append exactly this intent: "
                 '{"intent": "appointment_lookup"}',
                 "The app searches all consultant calendars for future appointments under the sender's number and replies with the result. Never guess or state an appointment time yourself.",
             ]

@@ -1530,6 +1530,158 @@ async def test_whatsapp_reminder_lookup_failure_is_reported(mocker):
 
 
 @pytest.mark.asyncio
+async def test_whatsapp_past_visit_question_looks_up_calendar_by_sender_number(mocker):
+    from core.history import InMemoryHistory
+    from core.main import _process_message
+
+    mocker.patch("core.main.HISTORY", InMemoryHistory())
+    mocker.patch("core.main.CONFIG", {"modules": {"booking": True}})
+    mocker.patch("core.main.PENDING_BOOKINGS", mocker.MagicMock())
+    mocker.patch("core.main.PENDING_BOOKINGS.get", return_value=None)
+    mocker.patch("core.main._get_pending_cancellation", return_value=[])
+    mocker.patch("core.main._get_pending_modification", return_value=None)
+    mocker.patch(
+        "core.main._handle_whatsapp_attendance_confirmation",
+        new_callable=mocker.AsyncMock,
+        return_value=False,
+    )
+    mocker.patch("core.main._find_past_events_by_phone", return_value=[{
+        "summary": "Initial evaluation - Child (Parent)",
+        "date": "Monday November 2, 2026",
+        "time": "09:00",
+        "location": "Clinic",
+        "consultant": "Sarah",
+        "start_datetime": "2026-11-02T09:00:00+08:00",
+    }])
+    ai = mocker.patch("core.main.get_ai_response")
+    send = mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
+
+    await _process_message(
+        "6591234567",
+        "When did my son visit in November 2026?",
+    )
+
+    send.assert_awaited_once_with(
+        "6591234567",
+        "I found 1 past appointment in November 2026 within the previous six months:\n"
+        "1. Initial evaluation - Child (Parent): Monday November 2, 2026 at 09:00 "
+        "with Sarah at Clinic",
+    )
+    ai.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_whatsapp_monthly_past_lookup_asks_for_year_then_counts_matching_visits(mocker):
+    from core.history import InMemoryHistory
+    from core.main import _process_message
+
+    mocker.patch("core.main.HISTORY", InMemoryHistory())
+    mocker.patch("core.main.CONFIG", {
+        "modules": {"booking": True},
+        "client": {"timezone": "Asia/Singapore"},
+    })
+    mocker.patch("core.main.PENDING_BOOKINGS", mocker.MagicMock())
+    mocker.patch("core.main._get_pending_payment_redis", return_value=None)
+    mocker.patch("core.main._pending_month_lookups", {})
+    mocker.patch("core.main.PENDING_BOOKINGS.get", return_value=None)
+    mocker.patch("core.main._get_pending_cancellation", return_value=[])
+    mocker.patch("core.main._get_pending_modification", return_value=None)
+    mocker.patch(
+        "core.main._handle_whatsapp_attendance_confirmation",
+        new_callable=mocker.AsyncMock,
+        return_value=False,
+    )
+    mocker.patch("core.main._find_past_events_by_phone", return_value=[
+        {
+            "id": "november-visit",
+            "summary": "Initial evaluation",
+            "date": "Monday November 2, 2026",
+            "time": "09:00",
+            "location": "Clinic",
+            "start_datetime": "2026-11-02T09:00:00+08:00",
+        },
+        {
+            "id": "october-visit",
+            "summary": "Follow-up",
+            "date": "Friday October 30, 2026",
+            "time": "10:00",
+            "location": "Clinic",
+            "start_datetime": "2026-10-30T10:00:00+08:00",
+        },
+    ])
+    send = mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
+
+    await _process_message("6591234567", "How many visits did my son have in November?")
+
+    assert send.await_args.args[1] == "Which year do you mean for November?"
+
+    await _process_message("6591234567", "2026")
+
+    assert send.await_args.args[1] == (
+        "I found 1 past appointment in November 2026 within the previous six months:\n"
+        "1. Initial evaluation: Monday November 2, 2026 at 09:00 at Clinic"
+    )
+
+
+@pytest.mark.asyncio
+async def test_whatsapp_monthly_future_lookup_counts_and_lists_matching_visits(mocker):
+    from core.history import InMemoryHistory
+    from core.main import _process_message
+
+    mocker.patch("core.main.HISTORY", InMemoryHistory())
+    mocker.patch("core.main.CONFIG", {
+        "modules": {"booking": True},
+        "client": {"timezone": "Asia/Singapore"},
+    })
+    mocker.patch("core.main.PENDING_BOOKINGS", mocker.MagicMock())
+    mocker.patch("core.main._get_pending_payment_redis", return_value=None)
+    mocker.patch("core.main._pending_month_lookups", {})
+    mocker.patch("core.main.PENDING_BOOKINGS.get", return_value=None)
+    mocker.patch("core.main._get_pending_cancellation", return_value=[])
+    mocker.patch("core.main._get_pending_modification", return_value=None)
+    mocker.patch(
+        "core.main._handle_whatsapp_attendance_confirmation",
+        new_callable=mocker.AsyncMock,
+        return_value=False,
+    )
+    mocker.patch("core.main._find_upcoming_events_by_phone", return_value=[
+        {
+            "id": "january-visit-1",
+            "summary": "Initial evaluation",
+            "date": "Monday January 4, 2027",
+            "time": "09:00",
+            "start_datetime": "2027-01-04T09:00:00+08:00",
+        },
+        {
+            "id": "january-visit-2",
+            "summary": "Follow-up",
+            "date": "Monday January 18, 2027",
+            "time": "10:00",
+            "start_datetime": "2027-01-18T10:00:00+08:00",
+        },
+        {
+            "id": "february-visit",
+            "summary": "Follow-up",
+            "date": "Monday February 1, 2027",
+            "time": "11:00",
+            "start_datetime": "2027-02-01T11:00:00+08:00",
+        },
+    ])
+    send = mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
+
+    await _process_message(
+        "6591234567",
+        "How many upcoming appointments do I have in January 2027?",
+    )
+
+    assert send.await_args.args[1] == (
+        "I found 2 upcoming appointments in January 2027 within the next six months:\n"
+        "1. Initial evaluation: Monday January 4, 2027 at 09:00\n"
+        "2. Follow-up: Monday January 18, 2027 at 10:00"
+    )
+
+
+@pytest.mark.asyncio
 async def test_whatsapp_yes_does_not_confirm_when_multiple_reminders_are_pending(mocker):
     from core.main import _handle_whatsapp_attendance_confirmation
 
