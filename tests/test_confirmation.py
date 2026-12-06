@@ -3,6 +3,7 @@ import pytest
 from core.confirmation import (
     awaiting_booking_confirmation,
     awaiting_booking_information,
+    is_cancellation_policy_question,
     is_exact_reply,
     prepare_booking_confirmation_prompt,
 )
@@ -61,3 +62,13 @@ def test_incomplete_or_generic_prompt_does_not_authorize_booking(text):
 def test_yes_to_booking_information_question_is_not_a_reminder_reply():
     history = [{"role": "assistant", "content": "Does the patient reside in Singapore?"}]
     assert awaiting_booking_information(history)
+
+
+@pytest.mark.parametrize("text", [
+    "What is the cancellation fee?",
+    "Wait, do I need to pay 100% of the fee?",
+    "Can you explain the cancellation policy?",
+    "How much is the charge if I cancel?",
+])
+def test_cancellation_policy_questions_are_detected(text):
+    assert is_cancellation_policy_question(text)

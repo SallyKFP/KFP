@@ -33,6 +33,7 @@ from core.confirmation import (
     BOOKING_NOT_CONFIRMED,
     REMINDER_NOT_CONFIRMED,
     awaiting_booking_information,
+    is_cancellation_policy_question,
     is_booking_confirmation_prompt,
     is_exact_reply,
     is_short_acknowledgement,
@@ -1421,6 +1422,50 @@ async def _handle_update(
             "cannot be rescheduled within 36 hours. Please contact the clinic if you "
             "need help."
         )
+        history.add(str(user_id), "assistant", response)
+        await _reply_to_message(client, token, chat_id, response)
+        return
+    if (
+        not (booking_prompt or booking_question)
+        and len(pending_cancellations) == 1
+        and is_exact_reply(user_text, "YES")
+    ):
+        response = await _handle_telegram_cancellation_confirmed(
+            client,
+            token,
+            chat_id,
+            config,
+            {"event_index": 1},
+        )
+        history.add(str(user_id), "assistant", response)
+        return
+    if (
+        not (booking_prompt or booking_question)
+        and len(pending_cancellations) == 1
+        and is_exact_reply(user_text, "NO")
+    ):
+        _pending_cancellations.pop(chat_id, None)
+        response = (
+            "Understood. Your appointment remains booked. "
+            "There has been no change to the appointment."
+        )
+        history.add(str(user_id), "assistant", response)
+        await _reply_to_message(client, token, chat_id, response)
+        return
+    if (
+        not (booking_prompt or booking_question)
+        and pending_cancellations
+        and is_cancellation_policy_question(user_text)
+    ):
+        policy = config["booking"].get(
+            "cancellation_policy",
+            "Please contact the clinic for the cancellation policy.",
+        )
+        response = f"The cancellation policy is: {policy}"
+        if len(pending_cancellations) == 1:
+            response += "\n\nDo you confirm that you want to cancel the appointment?"
+        else:
+            response += "\n\nWhich appointment would you like to cancel?"
         history.add(str(user_id), "assistant", response)
         await _reply_to_message(client, token, chat_id, response)
         return

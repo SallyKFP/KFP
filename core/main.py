@@ -43,6 +43,7 @@ from core.confirmation import (
     BOOKING_NOT_CONFIRMED,
     REMINDER_NOT_CONFIRMED,
     awaiting_booking_information,
+    is_cancellation_policy_question,
     is_booking_confirmation_prompt,
     is_exact_reply,
     is_short_acknowledgement,
@@ -1342,6 +1343,47 @@ async def _process_message(phone: str, user_text: str):
             "cannot be rescheduled within 36 hours. Please contact the clinic if you "
             "need help."
         )
+        HISTORY.add(phone, "assistant", response)
+        await WA.send_text(phone, response)
+        return
+    if (
+        not (booking_prompt or booking_question)
+        and len(pending_cancellations) == 1
+        and is_exact_reply(user_text, "YES")
+    ):
+        await _handle_cancellation_confirmed(
+            phone,
+            {"event_index": 1},
+            "",
+        )
+        return
+    if (
+        not (booking_prompt or booking_question)
+        and len(pending_cancellations) == 1
+        and is_exact_reply(user_text, "NO")
+    ):
+        _delete_pending_cancellation(phone)
+        response = (
+            "Understood. Your appointment remains booked. "
+            "There has been no change to the appointment."
+        )
+        HISTORY.add(phone, "assistant", response)
+        await WA.send_text(phone, response)
+        return
+    if (
+        not (booking_prompt or booking_question)
+        and pending_cancellations
+        and is_cancellation_policy_question(user_text)
+    ):
+        policy = CONFIG["booking"].get(
+            "cancellation_policy",
+            "Please contact the clinic for the cancellation policy.",
+        )
+        response = f"The cancellation policy is: {policy}"
+        if len(pending_cancellations) == 1:
+            response += "\n\nDo you confirm that you want to cancel the appointment?"
+        else:
+            response += "\n\nWhich appointment would you like to cancel?"
         HISTORY.add(phone, "assistant", response)
         await WA.send_text(phone, response)
         return

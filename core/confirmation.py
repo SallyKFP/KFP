@@ -32,6 +32,15 @@ def is_short_acknowledgement(text: str) -> bool:
     ))
 
 
+def is_cancellation_policy_question(text: str) -> bool:
+    return bool(re.search(
+        r"\b(?:cancel(?:lation|led|ling)?|charge|fee|cost|policy|"
+        r"36\s*(?:hour|hr)s?|100\s*(?:%|percent))\b",
+        text,
+        re.IGNORECASE,
+    ))
+
+
 def is_booking_confirmation_prompt(text: str) -> bool:
     if not (
         re.search(r"\bconfirm\b", text, re.IGNORECASE)
