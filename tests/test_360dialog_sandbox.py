@@ -92,7 +92,7 @@ def test_sandbox_retries_after_send_failure(sandbox_client):
     assert ai.call_args.args[1] == []
 
 
-def test_sandbox_non_text_does_not_call_ai_or_retrieve_media(sandbox_client):
+def test_sandbox_non_text_hands_over_without_ai_or_media(sandbox_client):
     client, send, ai, _ = sandbox_client
     payload = _payload()
     message = payload["entry"][0]["changes"][0]["value"]["messages"][0]
@@ -100,9 +100,7 @@ def test_sandbox_non_text_does_not_call_ai_or_retrieve_media(sandbox_client):
     message["audio"] = {"id": "test-media"}
     assert _post(client, payload).status_code == 200
     ai.assert_not_called()
-    send.assert_awaited_once_with(
-        RECIPIENT, "The sandbox supports text messages only. Please send a text message."
-    )
+    assert "flagged this for our team" in send.await_args.args[1]
 
 
 @pytest.mark.parametrize("env_name", [

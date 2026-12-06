@@ -11,6 +11,7 @@ HANDOVER_PLACEHOLDER = (
     "If there's anything else you'd like us to know, please feel free to send it here. "
     "Thank you for your patience."
 )
+UNSUPPORTED_FILE_HANDOVER_REASON = "Unsupported file received"
 HANDOVER_PAUSE_FAILURE_REPLY = (
     "I couldn't route this to our team just now. Please contact the clinic directly."
 )

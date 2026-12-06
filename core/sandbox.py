@@ -11,6 +11,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from config.loader import load_config
 from core.ai import get_ai_response, load_knowledge
 from core.history import InMemoryHistory
+from core.handover import HANDOVER_PLACEHOLDER
 from core.privacy import PRIVACY_UNAVAILABLE, PrivacyError, sanitize_message, warm_privacy
 from core.whatsapp import DialogSandboxClient
 
@@ -104,7 +105,7 @@ async def webhook(request: Request):
                     reply = PRIVACY_UNAVAILABLE
             else:
                 text = None
-                reply = "The sandbox supports text messages only. Please send a text message."
+                reply = HANDOVER_PLACEHOLDER
             try:
                 await request.app.state.whatsapp.send_text(sender, reply)
             except Exception:

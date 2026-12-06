@@ -32,6 +32,7 @@ from core.contact_names import format_patient_parent_label
 from core.handover import (
     BOOKING_HANDOVER_REPLY,
     HANDOVER_PAUSE_FAILURE_REPLY,
+    UNSUPPORTED_FILE_HANDOVER_REASON,
     compose_handover_reply,
     handover_reason,
     is_consultation_booking_request,
@@ -874,7 +875,10 @@ def _contact_row_html(contact: dict, csrf: str) -> str:
         subtitle = f"Telegram · {contact_id}"
 
     if handover_reason and not contact["bot_enabled"]:
-        subtitle += f" · Needs staff ({handover_reason} question)"
+        if handover_reason == UNSUPPORTED_FILE_HANDOVER_REASON:
+            subtitle += f" · Needs staff ({handover_reason})"
+        else:
+            subtitle += f" · Needs staff ({handover_reason} question)"
     row = _switch_row_html(
         title,
         subtitle,
@@ -1203,7 +1207,16 @@ async def receive_message(request: Request):
         if msg_type == "text":
             user_text = message["text"]["body"]
         else:
-            await WA.send_text(phone, "I can only process text messages for now. Please send your request as text.")
+            message_id = message.get("id")
+            if not _first_delivery(phone, message_id):
+                logger.info('Duplicate media message delivery ignored')
+                return Response(status_code=200)
+            await _send_whatsapp_handover(
+                phone,
+                UNSUPPORTED_FILE_HANDOVER_REASON,
+                "",
+                append_handover_notice=True,
+            )
             return Response(status_code=200)
 
     except (KeyError, IndexError):

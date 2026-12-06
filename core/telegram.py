@@ -22,6 +22,7 @@ from core.ai import (
 from core.handover import (
     BOOKING_HANDOVER_REPLY,
     HANDOVER_PAUSE_FAILURE_REPLY,
+    UNSUPPORTED_FILE_HANDOVER_REASON,
     compose_handover_reply,
     handover_reason,
     is_consultation_booking_request,
@@ -1153,11 +1154,14 @@ async def _handle_update(
 
     user_text = message.get("text", "").strip()
     if not user_text:
-        await _reply_to_message(
+        await _send_telegram_handover(
             client,
             token,
             chat_id,
-            "For this development bot, please send a text message.",
+            UNSUPPORTED_FILE_HANDOVER_REASON,
+            "",
+            history=history,
+            append_handover_notice=True,
         )
         return
 

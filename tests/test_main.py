@@ -683,23 +683,31 @@ def test_whatsapp_contact_is_registered_and_switch_controls_reply(mocker, monkey
     assert process.await_count == (1 if should_reply else 0)
 
 
-def test_whatsapp_audio_is_rejected_without_processing(mocker, monkeypatch):
+def test_whatsapp_audio_hands_over_without_processing(mocker, monkeypatch):
     monkeypatch.setattr("core.main.validate_webhook_signature", lambda *args: True)
     monkeypatch.setattr("core.main._sally_should_reply", mocker.AsyncMock(return_value=True))
     send = mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
     process = mocker.patch("core.main._process_message", new_callable=mocker.AsyncMock)
+    pause = mocker.patch(
+        "core.main._pause_for_handover",
+        new_callable=mocker.AsyncMock,
+        return_value=True,
+    )
     payload = json.loads(_whatsapp_text_body())
     message = payload["entry"][0]["changes"][0]["value"]["messages"][0]
     message["type"] = "audio"
+    message["id"] = "audio-media-1"
     message["audio"] = {"id": "test-media"}
 
     response = _post_signed_webhook(payload)
 
     assert response.status_code == 200
-    send.assert_awaited_once_with(
+    pause.assert_awaited_once_with(
+        "whatsapp",
         "15551234567",
-        "I can only process text messages for now. Please send your request as text.",
+        "Unsupported file received",
     )
+    assert "flagged this for our team" in send.await_args.args[1]
     process.assert_not_awaited()
 
 
