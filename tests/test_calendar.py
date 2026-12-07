@@ -459,3 +459,26 @@ def test_find_past_events_by_phone_searches_six_months_and_returns_newest_first(
     query_max = datetime.fromisoformat(query["timeMax"])
     assert query_max - query_min == timedelta(days=183)
     assert 0 <= (query_max - now).total_seconds() < 1
+
+
+def test_past_lookup_matches_complete_labeled_contact_number():
+    client, service = make_client()
+    start = (datetime.now(client._tz) - timedelta(days=1)).isoformat()
+    service.events.return_value.list.return_value.execute.return_value = {
+        "items": [
+            {"id": "formatted", "description": "WhatsApp: +65 9123 4567",
+             "start": {"dateTime": start}},
+            {"id": "phone", "description": "Phone: 6591234567",
+             "start": {"dateTime": start}},
+            {"id": "local", "description": "Phone: 9123 4567",
+             "start": {"dateTime": start}},
+            {"id": "other", "description": "WhatsApp: 16591234567",
+             "start": {"dateTime": start}},
+            {"id": "note", "description": "Note: 6591234567",
+             "start": {"dateTime": start}},
+        ],
+    }
+
+    found = client.find_past_events_by_phone("6591234567")
+
+    assert {event["id"] for event in found} == {"formatted", "phone", "local"}

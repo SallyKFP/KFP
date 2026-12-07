@@ -3,6 +3,7 @@ import base64
 import json
 import logging
 import os
+import re
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 
@@ -11,6 +12,7 @@ from google.oauth2.service_account import Credentials
 from googleapiclient.discovery import build
 
 from core.contact_names import format_patient_parent_label
+from core.dashboard_store import normalize_phone
 
 logger = logging.getLogger(__name__)
 
@@ -323,6 +325,7 @@ class CalendarClient:
             phone,
             now_dt - timedelta(days=horizon_days),
             now_dt,
+            require_contact_field=True,
         )
         return sorted(
             events,
@@ -335,6 +338,8 @@ class CalendarClient:
         phone: str,
         time_min: datetime,
         time_max: datetime,
+        *,
+        require_contact_field: bool = False,
     ) -> list[dict]:
         items: list[dict] = []
         page_token = None
@@ -358,7 +363,20 @@ class CalendarClient:
             if event.get("status") == "cancelled":
                 continue
             desc = event.get("description", "")
-            if phone in desc:
+            if require_contact_field:
+                sender = normalize_phone(phone)
+                contact_numbers = re.findall(
+                    r"^[ \t]*(?:WhatsApp|Phone|Booking contact phone):[ \t]*(\+?[\d][\d ()-]*)[ \t]*$",
+                    desc,
+                    re.IGNORECASE | re.MULTILINE,
+                )
+                matches_phone = sender is not None and any(
+                    normalize_phone(number) == sender
+                    for number in contact_numbers
+                )
+            else:
+                matches_phone = phone in desc
+            if matches_phone:
                 start = event["start"].get("dateTime", "")
                 # Format date as human-readable English
                 date_str = start[:10] if start else ""

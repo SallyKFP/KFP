@@ -24,6 +24,7 @@ from core.ai import (
     get_ai_response,
     is_consultant_expertise_question,
     is_past_appointment_lookup_request,
+    is_returning_patient_hint,
     load_knowledge,
     parse_month_appointment_lookup,
     remove_clinical_review_notices,
@@ -146,6 +147,34 @@ _BOOKING_REQUEST = re.compile(
     r"|\bappointment\b.{0,20}\bagain\b",
     re.IGNORECASE,
 )
+
+
+def _returning_patient_lookup_needed(user_text: str, history: list[dict]) -> bool:
+    if _BOOKING_REQUEST.search(user_text) or is_returning_patient_hint(user_text):
+        return True
+    if awaiting_booking_information(history):
+        return True
+    last_assistant = next(
+        (message.get("content", "") for message in reversed(history)
+         if message.get("role") == "assistant"),
+        "",
+    )
+    if not re.search(
+        r"\b(?:dates?|times?|slots?|available|availability|free)\b",
+        last_assistant,
+        re.IGNORECASE,
+    ):
+        return False
+    return any(
+        message.get("role") == "user"
+        and (
+            _BOOKING_REQUEST.search(message.get("content", ""))
+            or is_returning_patient_hint(message.get("content", ""))
+        )
+        for message in history
+    )
+
+
 _SATURDAY_RESCHEDULING_MESSAGE = (
     "Saturday appointments are prepaid at SGD 300 for a single intervention and are "
     "non-refundable. Rescheduling is allowed only when requested more than 36 hours "
@@ -1547,7 +1576,7 @@ async def _process_message(phone: str, user_text: str):
         and CONFIG.get("booking", {}).get("services")
         and not pending_modification
         and not pending_cancellations
-        and (booking_question or _BOOKING_REQUEST.search(user_text))
+        and _returning_patient_lookup_needed(user_text, history)
     ):
         try:
             past_events = await asyncio.to_thread(_find_past_events_by_phone, phone)

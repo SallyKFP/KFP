@@ -255,6 +255,14 @@ In replies over WhatsApp, the assistant should not repeat the clinic's phone num
 
 Conversation history is short-term context, not a permanent patient record: the system sends up to the most recent 20 messages to the model. Redis-backed history expires after 7 days without activity; the in-memory fallback is lost when the app restarts. The assistant does not independently retain memories outside this history.
 
+For WhatsApp booking requests and returning-patient hints, the app searches the
+previous 183 days on the configured calendars. A past event matches only when its
+`WhatsApp:`, `Phone:`, or `Booking contact phone:` field contains the sender's
+complete number (formatting and local Singapore numbers are normalized). When
+available, patient and parent names, recorded age range, referral, and previous
+service are provided as suggestions; the patient must confirm the booking summary.
+Shared numbers can match multiple patients, and old age ranges may need correction.
+
 ---
 
 ## Privacy boundary

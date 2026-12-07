@@ -1059,6 +1059,119 @@ async def test_booking_request_passes_recent_patient_suggestions_to_ai(mocker):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("message", "previous"),
+    [
+        ("We've been here before.", []),
+        ("We're returning patients.", []),
+        (
+            "Let's do 12 noon then",
+            [
+                {"role": "user", "content": "I'd like another appointment."},
+                *[
+                    {"role": role, "content": content}
+                    for role, content in (
+                        ("assistant", "Which consultant?"),
+                        ("user", "Sarah."),
+                        ("assistant", "Which day?"),
+                        ("user", "Tuesday."),
+                        ("assistant", "I'll check."),
+                        ("user", "Thank you."),
+                    )
+                ],
+                {"role": "assistant", "content": "These times are available: 12:00."},
+            ],
+        ),
+    ],
+)
+async def test_returning_hints_and_booking_continuations_search_automatically(
+    mocker, message, previous,
+):
+    from core.main import _process_message
+
+    history = mocker.MagicMock()
+    history.get.return_value = previous
+    mocker.patch("core.main.HISTORY", history)
+    mocker.patch("core.main.CONFIG", {
+        "modules": {"booking": True},
+        "booking": {"services": [{"name": "Follow-up intervention"}]},
+    })
+    mocker.patch(
+        "core.main._handle_whatsapp_attendance_confirmation",
+        new_callable=mocker.AsyncMock,
+        return_value=False,
+    )
+    lookup = mocker.patch("core.main._find_past_events_by_phone", return_value=[
+        {
+            "patient_name": "Jane Child",
+            "parent_name": "Alex Parent",
+            "service": "Initial evaluation",
+            "patient_age_group": "Child (0-12)",
+        },
+        {"patient_name": "Sam Child", "parent_name": "Alex Parent"},
+    ])
+    ai = mocker.patch("core.main.get_ai_response", return_value="How can I help?")
+    mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
+
+    await _process_message("6591234567", message)
+
+    lookup.assert_called_once_with("6591234567")
+    context = ai.call_args.kwargs["returning_patient_context"]
+    assert "Jane Child" in context
+    assert "Sam Child" in context
+    assert "Alex Parent" in context
+    assert "Child (0-12)" in context
+    assert "Follow-up intervention" in context
+    assert "multiple candidates" in context
+
+
+@pytest.mark.parametrize("message", [
+    "Hello",
+    "We have never been here before.",
+    "We have not been here before.",
+])
+def test_unrelated_or_new_patient_messages_do_not_trigger_returning_lookup(message):
+    from core.main import _returning_patient_lookup_needed
+
+    assert not _returning_patient_lookup_needed(message, [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lookup_error", [False, True])
+async def test_returning_hint_handles_missing_or_unavailable_history(mocker, lookup_error):
+    from core.main import _process_message
+
+    history = mocker.MagicMock()
+    history.get.return_value = []
+    mocker.patch("core.main.HISTORY", history)
+    mocker.patch("core.main.CONFIG", {
+        "modules": {"booking": True},
+        "booking": {"services": [{"name": "Follow-up intervention"}]},
+    })
+    mocker.patch(
+        "core.main._handle_whatsapp_attendance_confirmation",
+        new_callable=mocker.AsyncMock,
+        return_value=False,
+    )
+    mocker.patch(
+        "core.main._find_past_events_by_phone",
+        side_effect=RuntimeError("calendar unavailable") if lookup_error else None,
+        return_value=[],
+    )
+    ai = mocker.patch("core.main.get_ai_response", return_value="How can I help?")
+    send = mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
+
+    await _process_message("6591234567", "We've been here before.")
+
+    if lookup_error:
+        ai.assert_not_called()
+        assert "couldn't retrieve" in send.await_args.args[1]
+    else:
+        assert "returning_patient_context" not in ai.call_args.kwargs
+        send.assert_awaited_once_with("6591234567", "How can I help?")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("patients", "answer", "expected"),
     [
         (

@@ -337,6 +337,25 @@ def _patient_type(user_message: str) -> str | None:
     return None
 
 
+def is_returning_patient_hint(user_message: str) -> bool:
+    if re.search(
+        r"\b(?:never|not|haven['’]t|hasn['’]t|hadn['’]t|didn['’]t)\b"
+        r".{0,35}\b(?:been|visited|seen|attended|come|had)\b",
+        user_message,
+        re.IGNORECASE,
+    ):
+        return False
+    return bool(
+        _patient_type(user_message) == "existing"
+        or re.search(
+            r"\b(?:saw|met)\b.{0,40}\b(?:before|previously|last\s+(?:week|month|year))\b"
+            r"|\bfollow[- ]?up\b",
+            user_message,
+            re.IGNORECASE,
+        )
+    )
+
+
 def _remembered_patient_type(user_message: str, history: list[dict]) -> str | None:
     patient_type = _patient_type(user_message)
     if patient_type:
@@ -1325,7 +1344,7 @@ def build_system_prompt(
             ),
             "",
             "IMPORTANT about the booking experience:",
-            "- When internal returning-patient context is present, use it to suggest prior patient details. If one candidate is listed and the patient has not already identified someone else, suggest that candidate by name and ask whether the appointment is for them; use the exact patient reference so the application can restore the name. Do not say only 'the same patient'. If more than one candidate is listed, ask which patient the booking is for rather than selecting one. If the latest service was an initial evaluation and a follow-up service is configured, suggest the follow-up but let the patient choose. Reused details must appear in the complete booking summary for confirmation; never reuse an old date or time.",
+            "- When internal returning-patient context is present and the patient wants to book, use it to suggest prior patient details. Do not assume that mentioning a past visit means they want to book. If one candidate is listed and the patient has not already identified someone else, suggest that candidate by name and ask whether the appointment is for them; use the exact patient reference so the application can restore the name. Do not say only 'the same patient'. If more than one candidate is listed, ask which patient the booking is for rather than selecting one. If the latest service was an initial evaluation and a follow-up service is configured, suggest the follow-up but let the patient choose. Reused details must appear in the complete booking summary for confirmation; never reuse an old date or time.",
             "- 'Tomorrow' means the day after today. 'Day after tomorrow' is two days later. ALWAYS resolve these expressions to the actual date.",
             "- If the user says something vague like 'tomorrow', 'Wednesday' or 'next week', YOU resolve the actual date and propose a time.",
             "  Example: if today is Tuesday 03/31, 'tomorrow' = Wednesday 04/01. Reply: 'Tomorrow Wednesday 04/01 at 10:00. Does that work for you?'",
