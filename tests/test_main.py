@@ -1016,6 +1016,48 @@ async def test_consultation_booking_request_does_not_handover_or_pause_sally(moc
 
 
 @pytest.mark.asyncio
+async def test_booking_request_passes_recent_patient_suggestions_to_ai(mocker):
+    from core.main import _process_message
+
+    history = mocker.MagicMock()
+    history.get.return_value = []
+    mocker.patch("core.main.HISTORY", history)
+    mocker.patch("core.main.CONFIG", {
+        "modules": {"booking": True},
+        "booking": {
+            "services": [
+                {"name": "Initial evaluation"},
+                {"name": "Follow-up intervention"},
+            ],
+        },
+    })
+    mocker.patch(
+        "core.main._handle_whatsapp_attendance_confirmation",
+        new_callable=mocker.AsyncMock,
+        return_value=False,
+    )
+    past_lookup = mocker.patch("core.main._find_past_events_by_phone", return_value=[{
+        "patient_name": "Jane Child",
+        "parent_name": "Alex Parent",
+        "service": "Initial evaluation",
+        "patient_age_group": "Child (0-12)",
+        "referral_name": "Dr Tan",
+        "booking_phone": "+6591234567",
+    }])
+    ai = mocker.patch("core.main.get_ai_response", return_value="What date and time work for you?")
+    send = mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
+
+    await _process_message("6591234567", "I'd like to book another appointment.")
+
+    past_lookup.assert_called_once_with("6591234567")
+    context = ai.call_args.kwargs["returning_patient_context"]
+    assert "Jane Child" in context
+    assert "Child (0-12)" in context
+    assert "Follow-up intervention" in context
+    send.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_whatsapp_availability_range_intent_returns_calendar_results(mocker):
     from core.main import _process_message
 
@@ -1953,6 +1995,54 @@ async def test_booking_intent_requires_child_parent_dob_and_referral(mocker):
 
     mock_calendar.create_event.assert_not_called()
     assert "referring person's name" in mock_send.call_args.args[1]
+
+
+@pytest.mark.asyncio
+async def test_booking_intent_uses_confirmed_age_group_without_dob(mocker):
+    from core.main import _handle_booking_intent
+
+    mocker.patch("core.main.CONFIG", {
+        "client": {"name": "Test", "timezone": "Asia/Singapore"},
+        "modules": {"booking": True, "payments": False},
+        "booking": {
+            "business_hours": {"start": "08:00", "end": "18:00"},
+            "services": [{"name": "Follow-up intervention", "duration_minutes": 60, "price": 280}],
+            "locations": [{"name": "Clinic", "address": "Clinic address", "days": ["monday"]}],
+        },
+    })
+    mocker.patch("core.main.HISTORY.add")
+    mocker.patch("core.main._patient_has_upcoming_appointment", return_value=False)
+    mocker.patch(
+        "core.main._save_confirmed_contact_label",
+        new_callable=mocker.AsyncMock,
+    )
+    mock_send = mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
+    mock_calendar = mocker.MagicMock()
+    mock_calendar.is_slot_available.return_value = True
+    mocker.patch("core.main._get_calendar_client", return_value=mock_calendar)
+
+    await _handle_booking_intent(
+        "6591234567",
+        {
+            "intent": "booking_draft",
+            "service": "Follow-up intervention",
+            "location": "Clinic",
+            "date": "2027-03-15",
+            "time": "10:00",
+            "child_name": "Child Example",
+            "patient_age_group": "Child (0-12)",
+            "parent_name": "Parent Example",
+            "referral_name": "None",
+            "patient_resides_in_singapore": "yes",
+            "booking_phone": "+6591234567",
+        },
+        "Checking the appointment.",
+    )
+
+    mock_calendar.create_event.assert_called_once()
+    assert mock_calendar.create_event.call_args.kwargs["patient_age_group"] == "Child (0-12)"
+    assert "child_dob" not in mock_calendar.create_event.call_args.kwargs
+    mock_send.assert_awaited_once()
 
 
 @pytest.mark.asyncio

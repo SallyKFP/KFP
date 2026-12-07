@@ -9,13 +9,13 @@ from typing import Callable
 from core.confirmation import BOOKING_CONFIRMATION_INSTRUCTION, is_short_acknowledgement
 from core.dashboard_store import normalize_phone
 from core.patient_dates import validate_patient_dob
+from modules.booking.calendar import validate_patient_age_group
 
 BOOKING_FIELDS = (
     ("service", "Service"),
     ("date", "Date"),
     ("time", "Time"),
     ("child_name", "Patient"),
-    ("child_dob", "Patient DOB"),
     ("parent_name", "Parent"),
     ("referral_name", "Referral"),
     ("patient_resides_in_singapore", "Patient resides in Singapore"),
@@ -204,6 +204,20 @@ def validate_details(details: dict, *, timezone: str = "UTC") -> dict[str, str]:
         if not isinstance(value, str) or not value.strip() or "\n" in value or "\r" in value:
             raise ValueError(f"Please provide a valid {label}.")
         result[key] = value.strip()
+    child_dob = details.get("child_dob")
+    patient_age_group = details.get("patient_age_group")
+    if child_dob is not None:
+        if not isinstance(child_dob, str) or not child_dob.strip() or "\n" in child_dob or "\r" in child_dob:
+            raise ValueError("Please provide a valid Patient DOB.")
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", child_dob.strip()):
+            raise ValueError("Please provide valid dates (YYYY-MM-DD) and time (HH:MM).")
+        try:
+            result["child_dob"] = date.fromisoformat(child_dob.strip()).isoformat()
+        except ValueError as exc:
+            raise ValueError("Please provide valid dates (YYYY-MM-DD) and time (HH:MM).") from exc
+        validate_patient_dob(result["child_dob"], timezone)
+    else:
+        result["patient_age_group"] = validate_patient_age_group(patient_age_group)
     booking_phone = details.get("booking_phone")
     if booking_phone is not None:
         if not isinstance(booking_phone, str) or "\n" in booking_phone or "\r" in booking_phone:
@@ -226,15 +240,14 @@ def validate_details(details: dict, *, timezone: str = "UTC") -> dict[str, str]:
             raise ValueError("Please provide a note of 1 to 1500 characters.")
         result["observations"] = " ".join(observations.split())
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", result["date"]) or not re.fullmatch(
-        r"\d{4}-\d{2}-\d{2}", result["child_dob"]
-    ) or not re.fullmatch(r"\d{2}:\d{2}", result["time"]):
+        r"\d{2}:\d{2}", result["time"]
+    ):
         raise ValueError("Please provide valid dates (YYYY-MM-DD) and time (HH:MM).")
     try:
         date.fromisoformat(result["date"])
         dt_time.fromisoformat(result["time"])
     except ValueError as exc:
         raise ValueError("Please provide valid dates (YYYY-MM-DD) and time (HH:MM).") from exc
-    validate_patient_dob(result["child_dob"], timezone)
     if result["patient_resides_in_singapore"].casefold() not in {"yes", "no"}:
         raise ValueError("Please confirm whether the patient resides in Singapore (yes or no).")
     return result
@@ -242,7 +255,15 @@ def validate_details(details: dict, *, timezone: str = "UTC") -> dict[str, str]:
 
 def format_summary(details: dict[str, str], proposed_observations: str | None = None) -> str:
     lines = ["Please check these booking details:"]
-    lines.extend(f"- {label}: {details[key]}" for key, label in BOOKING_FIELDS)
+    for key, label in BOOKING_FIELDS:
+        lines.append(f"- {label}: {details[key]}")
+        if key == "child_name":
+            age_detail = (
+                ("Patient DOB", details["child_dob"])
+                if details.get("child_dob")
+                else ("Patient age range", details["patient_age_group"])
+            )
+            lines.append(f"- {age_detail[0]}: {age_detail[1]}")
     if details.get("booking_phone"):
         lines.append(f"- Booking contact phone: {details['booking_phone']}")
     if details.get("consultant"):

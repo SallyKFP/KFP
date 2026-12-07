@@ -32,6 +32,7 @@ Service businesses -- dentists, nutritionists, physiotherapists, salons -- lose 
 | **Conversational booking** | Natural language via WhatsApp, powered by Claude |
 | **Real-time availability** | Google Calendar integration with slot locking |
 | **Full lifecycle** | Create, cancel, and modify appointments |
+| **Returning patients** | Suggests details from recent appointments matched by WhatsApp number; patients confirm before booking |
 | **Smart dates** | "tomorrow", "next Wednesday", "next week" resolved to real dates |
 | **Reminders** | Automated WhatsApp messages 24h before appointments |
 | **Payments** | Optional Mercado Pago integration with checkout links |

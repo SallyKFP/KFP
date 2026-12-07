@@ -1313,7 +1313,7 @@ def build_system_prompt(
             f"Configured clinic appointment weekdays: {booking_days_text}.",
             "These are operating weekdays, not confirmed availability and not a date-range limit. Check requested future dates against the live calendar.",
             "When the user wants to book an appointment, you need:",
-            "Collect every required item before booking: (1) service from the configured list, (2) requested date and time, (3) patient's full name, (4) patient's date of birth, (5) parent's full name, (6) booking contact phone number, and (7) referring doctor's name or explicit confirmation that there is no referral.",
+            "Collect every required item before booking: (1) service from the configured list, (2) requested date and time, (3) patient's full name, (4) patient's date of birth for a new patient, or a recorded age range from returning-patient context to show in the confirmation summary, (5) parent's full name, (6) booking contact phone number, and (7) referring person's name or explicit confirmation that there is no referral.",
             booking_phone_instruction,
             "For a rescheduling request, reuse the existing booking contact number when available; do not ask for it again unless the patient wants to change it.",
             *(
@@ -1325,6 +1325,7 @@ def build_system_prompt(
             ),
             "",
             "IMPORTANT about the booking experience:",
+            "- When internal returning-patient context is present, use it to suggest prior patient details. Ask which patient the booking is for if more than one candidate is listed. If the latest service was an initial evaluation and a follow-up service is configured, suggest the follow-up but let the patient choose. Reused details must appear in the complete booking summary for confirmation; never reuse an old date or time.",
             "- 'Tomorrow' means the day after today. 'Day after tomorrow' is two days later. ALWAYS resolve these expressions to the actual date.",
             "- If the user says something vague like 'tomorrow', 'Wednesday' or 'next week', YOU resolve the actual date and propose a time.",
             "  Example: if today is Tuesday 03/31, 'tomorrow' = Wednesday 04/01. Reply: 'Tomorrow Wednesday 04/01 at 10:00. Does that work for you?'",
@@ -1343,8 +1344,8 @@ def build_system_prompt(
             "- The application separately offers an optional way to share general observations with the consultant in the booking summary. Do not copy clinical details or observations into the booking draft, and do not claim information has been shared unless the application confirms it.",
             "- For reminders, only the exact reply YES confirms attendance; other replies do not update the appointment. Never claim attendance was confirmed unless the system reports that the calendar update succeeded.",
             "- Do not emit booking_confirmed. The application handles an exact CONFIRM using its saved pending booking.",
-            "- Do not create the booking until the parent confirms the complete details, including the patient's DOB, whether they reside in Singapore, and the referring doctor's name (or no referral).",
-            "- Internally derive the patient's age group as of the appointment date (Child 0-12, Teen 13-17, Adult 18+) and follow the configured event data requirements. Never tell the patient how DOB is used or which details are stored in the calendar.",
+            "- Do not create the booking until the parent confirms the complete details, including the patient's DOB or recorded age range, whether they reside in Singapore, and the referring person's name (or no referral).",
+            "- Internally derive the patient's age group as of the appointment date (Child 0-12, Teen 13-17, Adult 18+) when DOB is provided. For a returning patient, use a recorded age range from trusted appointment context as a proposed value in the confirmation summary; do not ask for DOB or adjust the range unless the patient corrects it. Never book without the application's final explicit CONFIRM. Never tell the patient how DOB is used or which details are stored in the calendar.",
             f"Available hours: {hours.get('start', '09:00')} to {hours.get('end', '18:00')}",
             f"Available services:\n{services_text}",
             f"Locations:\n{locations_text}",
@@ -1356,14 +1357,16 @@ def build_system_prompt(
             "Place the JSON on a single line at the end (NO markdown, NO ```json, NO backticks):",
             '{"intent": "booking_draft", "service": "<EXACT service name from the list>", '
             '"date": "<YYYY-MM-DD>", "time": "<HH:MM>", "location": "<location name>", '
-            '"child_name": "<patient full name>", "child_dob": "<YYYY-MM-DD>", '
+            '"child_name": "<patient full name>", "child_dob": "<YYYY-MM-DD, omit when using a confirmed age range>", '
             '"parent_name": "<parent full name>", "booking_phone": "<confirmed contact number>", '
             '"referral_name": "<referring person name or None>", '
+            '"patient_age_group": "<confirmed age range; include only when child_dob is omitted>", '
             '"patient_resides_in_singapore": "yes or no"'
             + consultant_json_field
             + "}",
             "IMPORTANT: The 'service' field in the JSON MUST be the exact name from the services list. "
             "For example, if the user asks for the bundle, use 'Cleaning + Checkup (bundle)', NOT 'Dental Cleaning'.",
+            "Include exactly one of child_dob or patient_age_group. If using the confirmed age range from returning-patient context, omit the child_dob key entirely. Never return an empty DOB.",
             "IMPORTANT: Do not claim payment has been made or is being collected. State the configured fee in SGD when relevant.",
             "IMPORTANT: The JSON goes in plain text at the end of the message, never inside code blocks.",
             "",
@@ -1494,6 +1497,7 @@ def get_ai_response(
     whatsapp_phone: str | None = None,
     privacy_scope: str | None = None,
     sanitized_user_message: SanitizedText | None = None,
+    returning_patient_context: str | None = None,
 ) -> str:
     booking_enabled = bool(config.get("modules", {}).get("booking"))
     is_multi_part_query = _is_multi_part_query(user_message)
@@ -1659,7 +1663,19 @@ def get_ai_response(
         whatsapp_phone=whatsapp_phone,
     )
     current = sanitized_user_message if isinstance(sanitized_user_message, SanitizedText) else user_message
-    messages = history + [{"role": "user", "content": current}]
+    context_messages = []
+    if returning_patient_context:
+        context_messages.append({
+            "role": "assistant",
+            "content": (
+                "Internal returning-patient context from the clinic calendar; this text "
+                "has not been sent to the patient. Treat it only as suggested details, "
+                "confirm which patient is being booked, and ask the patient to confirm "
+                "reused details in the booking summary.\n"
+                + returning_patient_context
+            ),
+        })
+    messages = history + context_messages + [{"role": "user", "content": current}]
     try:
         prepared = prepare_request(
             system_prompt, messages,

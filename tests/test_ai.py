@@ -1434,6 +1434,49 @@ def test_get_ai_response_uses_history_to_control_greeting(monkeypatch):
     assert "Begin with exactly: 'Hi, I'm Sally from Kids Focus Physiotherapy.'" not in prompts[1]
 
 
+def test_returning_patient_context_is_deidentified_before_model_request(monkeypatch):
+    from core import privacy
+
+    calls = []
+
+    class FakeMessages:
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            return SimpleNamespace(content=[SimpleNamespace(type="text", text="Reply")])
+
+    monkeypatch.setattr(
+        "core.ai.get_client",
+        lambda: SimpleNamespace(messages=FakeMessages()),
+    )
+    privacy.remember_calendar_events("whatsapp:6591234567", [{
+        "patient_name": "Jane Child",
+        "parent_name": "Alex Parent",
+        "booking_phone": "+6591234567",
+    }])
+
+    get_ai_response(
+        "I'd like to book another appointment.",
+        [],
+        {
+            "client": {"name": "Kids Focus Physiotherapy", "timezone": "Asia/Singapore"},
+            "modules": {"booking": True},
+            "booking": {"services": [], "locations": []},
+        },
+        "",
+        whatsapp_phone="6591234567",
+        returning_patient_context=(
+            "Patient: Jane Child\nParent/guardian: Alex Parent\n"
+            "Recorded patient age range: Child (0-12)"
+        ),
+    )
+
+    payload = calls[0]["system"] + json.dumps(calls[0]["messages"])
+    assert "Jane Child" not in payload
+    assert "Alex Parent" not in payload
+    assert "<PII_PERSON_" in payload
+    assert "Child (0-12)" in payload
+
+
 def test_prompt_routes_child_condition_questions_to_appointment_faq():
     prompt = build_system_prompt(
         {"client": {"name": "Kids Focus Physiotherapy"}, "modules": {}},

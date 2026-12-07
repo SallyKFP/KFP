@@ -72,6 +72,7 @@ from modules.booking.calendar import (
     CalendarClient,
     Slot,
     patient_age_group,
+    validate_patient_age_group,
     validate_booking_slot,
 )
 from modules.booking.availability import check_availability_range, check_slot_availability
@@ -138,6 +139,13 @@ _message_locks: dict[str, float] = {}  # phone -> lock expiry timestamp
 
 # Keywords that indicate the user wants to modify an existing booking
 _MODIFICATION_KEYWORDS = {"change", "modify", "move", "reschedule", "switch", "postpone", "cambiar", "modificar", "mover", "reprogramar"}
+_BOOKING_REQUEST = re.compile(
+    r"\b(?:book(?:ing)?|schedule|arrange|make)\b"
+    r"|\b(?:another|new|follow[- ]?up)\s+(?:appointment|session)\b"
+    r"|\b(?:would like|want|need)\s+(?:a\s+)?follow[- ]?up\b"
+    r"|\bappointment\b.{0,20}\bagain\b",
+    re.IGNORECASE,
+)
 _SATURDAY_RESCHEDULING_MESSAGE = (
     "Saturday appointments are prepaid at SGD 300 for a single intervention and are "
     "non-refundable. Rescheduling is allowed only when requested more than 36 hours "
@@ -473,6 +481,59 @@ def _find_past_events_by_phone(phone: str) -> list[dict]:
         key=lambda event: event.get("start_datetime", ""),
         reverse=True,
     )
+
+
+def _returning_patient_booking_context(events: list[dict]) -> str:
+    """Build minimal prefill context from the most recent event for each patient."""
+    latest_by_patient = {}
+    for event in events:
+        patient_name = str(event.get("patient_name", "")).strip()
+        if not patient_name:
+            continue
+        key = patient_name.casefold()
+        if key not in latest_by_patient:
+            latest_by_patient[key] = event
+
+    if not latest_by_patient:
+        return ""
+
+    services = CONFIG.get("booking", {}).get("services", [])
+    follow_up_service = next(
+        (
+            item["name"] for item in services
+            if re.search(r"\bfollow[- ]?up\b", item.get("name", ""), re.IGNORECASE)
+        ),
+        None,
+    )
+    lines = [
+        "Internal returning-patient suggestions from recent appointments matching this WhatsApp number.",
+        "The number may be shared by family members. Ask which patient the booking is for if there are multiple candidates.",
+        "Use these details only as suggestions for the selected patient. Show reused details in the booking summary and require the patient's explicit confirmation. Do not copy the previous date or time.",
+    ]
+    for index, event in enumerate(latest_by_patient.values(), 1):
+        service = str(event.get("service", "")).strip()
+        if not service:
+            service = str(event.get("summary", "")).partition(" - ")[0].strip()
+        lines.append(f"Candidate {index}:")
+        for label, key in (
+            ("Patient", "patient_name"),
+            ("Parent/guardian", "parent_name"),
+            ("Previous service", "service"),
+            ("Recorded patient age range", "patient_age_group"),
+            ("Referring person", "referral_name"),
+            ("Booking contact phone", "booking_phone"),
+        ):
+            value = service if key == "service" else str(event.get(key, "")).strip()
+            if value:
+                lines.append(f"{label}: {value}")
+        if (
+            follow_up_service
+            and service.casefold() == "initial evaluation"
+        ):
+            lines.append(
+                f"Suggested next service: {follow_up_service}. Offer it as a suggestion and ask the patient to confirm the service."
+            )
+    return "\n".join(lines)
 
 
 def _patient_has_upcoming_appointment(patient_name: str) -> bool:
@@ -1479,9 +1540,35 @@ async def _process_message(phone: str, user_text: str):
                 logger.info('Pending appointment modification saved')
 
     # Get AI response
+    returning_patient_context = None
+    if (
+        CONFIG.get("modules", {}).get("booking")
+        and CONFIG.get("booking", {}).get("services")
+        and not pending_modification
+        and not pending_cancellations
+        and (booking_question or _BOOKING_REQUEST.search(user_text))
+    ):
+        try:
+            past_events = await asyncio.to_thread(_find_past_events_by_phone, phone)
+        except Exception:
+            logger.error("Returning-patient appointment lookup failed")
+            response = (
+                "I couldn't retrieve previous appointment details right now. "
+                "I can still help if you provide the booking details again, or you can try shortly."
+            )
+            HISTORY.add(phone, "assistant", response)
+            await WA.send_text(phone, response)
+            return
+        returning_patient_context = _returning_patient_booking_context(past_events) or None
+
+    ai_kwargs = {
+        "whatsapp_phone": phone,
+        "sanitized_user_message": sanitized_user_message,
+    }
+    if returning_patient_context:
+        ai_kwargs["returning_patient_context"] = returning_patient_context
     ai_response = get_ai_response(
-        user_text, history, CONFIG, KNOWLEDGE, whatsapp_phone=phone,
-        sanitized_user_message=sanitized_user_message,
+        user_text, history, CONFIG, KNOWLEDGE, **ai_kwargs,
     )
 
     # Check for intent
@@ -1877,7 +1964,6 @@ async def _handle_booking_intent(
     required_patient_fields = (
         "child_name",
         "parent_name",
-        "child_dob",
         "referral_name",
         "patient_resides_in_singapore",
     )
@@ -1887,10 +1973,17 @@ async def _handle_booking_intent(
     ]
     if missing_patient_fields:
         error_msg = (
-            "To complete the booking request, please provide the patient's full name "
-            "and date of birth, the parent's full name, and the referring person's "
-            "name (or say there is no referral), and confirm whether the patient "
-            "resides in Singapore."
+            "To complete the booking request, please provide the patient's full name, "
+            "the parent's full name, and the referring person's name (or say there is "
+            "no referral), and confirm whether the patient resides in Singapore."
+        )
+        HISTORY.add(phone, "assistant", error_msg)
+        await WA.send_text(phone, error_msg)
+        return
+    if not intent.get("child_dob") and not intent.get("patient_age_group"):
+        error_msg = (
+            "Please provide the patient's date of birth, or confirm the age range "
+            "from the previous appointment."
         )
         HISTORY.add(phone, "assistant", error_msg)
         await WA.send_text(phone, error_msg)
@@ -1907,14 +2000,23 @@ async def _handle_booking_intent(
         )
         await _send_whatsapp_handover(phone, "admin", BOOKING_HANDOVER_REPLY)
         return
-    try:
-        child_dob = validate_patient_dob(
-            intent["child_dob"], CONFIG.get("client", {}).get("timezone", "UTC"),
-        )
-    except ValueError as exc:
-        HISTORY.add(phone, "assistant", str(exc))
-        await WA.send_text(phone, str(exc))
-        return
+    child_dob = None
+    if intent.get("child_dob"):
+        try:
+            child_dob = validate_patient_dob(
+                intent["child_dob"], CONFIG.get("client", {}).get("timezone", "UTC"),
+            )
+        except ValueError as exc:
+            HISTORY.add(phone, "assistant", str(exc))
+            await WA.send_text(phone, str(exc))
+            return
+    else:
+        try:
+            age_group = validate_patient_age_group(intent.get("patient_age_group"))
+        except ValueError as exc:
+            HISTORY.add(phone, "assistant", str(exc))
+            await WA.send_text(phone, str(exc))
+            return
 
     try:
         booking_date = date.fromisoformat(intent["date"])
@@ -1930,7 +2032,8 @@ async def _handle_booking_intent(
         await _send_whatsapp_handover(phone, "admin", BOOKING_HANDOVER_REPLY)
         return
 
-    age_group = patient_age_group(child_dob, booking_date)
+    if child_dob is not None:
+        age_group = patient_age_group(child_dob, booking_date)
 
     try:
         validate_booking_slot(

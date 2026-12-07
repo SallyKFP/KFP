@@ -77,6 +77,18 @@ def patient_age_group(date_of_birth: date, appointment_date: date) -> str:
     return "Adult (18+)"
 
 
+def validate_patient_age_group(value: str | None) -> str:
+    """Validate an age range copied from a prior appointment."""
+    age_groups = {
+        "child (0-12)": "Child (0-12)",
+        "teen (13-17)": "Teen (13-17)",
+        "adult (18+)": "Adult (18+)",
+    }
+    if not isinstance(value, str) or value.strip().casefold() not in age_groups:
+        raise ValueError("Please provide a valid patient age range or date of birth.")
+    return age_groups[value.strip().casefold()]
+
+
 def _get_credentials() -> Credentials:
     raw = os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON", "")
     service_account_info = json.loads(base64.b64decode(raw))
@@ -343,6 +355,8 @@ class CalendarClient:
 
         matching = []
         for event in items:
+            if event.get("status") == "cancelled":
+                continue
             desc = event.get("description", "")
             if phone in desc:
                 start = event["start"].get("dateTime", "")
@@ -362,8 +376,10 @@ class CalendarClient:
                     "calendar_id": self._calendar_id,
                     "start_datetime": start,
                     "summary": event.get("summary", ""),
+                    "service": event.get("summary", "").partition(" - ")[0].strip(),
                     "patient_name": self._event_patient_name(event),
                     "parent_name": self._event_field(event, "Parent/guardian"),
+                    "patient_age_group": self._event_field(event, "Patient age group"),
                     "referral_name": self._event_field(event, "Referring doctor"),
                     "booking_phone": self._event_field(event, "Booking contact phone"),
                     "date": date_str,

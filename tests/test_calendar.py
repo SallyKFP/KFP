@@ -433,6 +433,16 @@ def test_find_past_events_by_phone_searches_six_months_and_returns_newest_first(
             {
                 "id": "recent",
                 "summary": "Initial evaluation - Child (Parent)",
+                "description": (
+                    "WhatsApp: 6591234567\nPatient: Child\n"
+                    "Patient age group: Child (0-12)"
+                ),
+                "start": {"dateTime": recent_start},
+            },
+            {
+                "id": "cancelled",
+                "status": "cancelled",
+                "summary": "Follow-up - Child (Parent)",
                 "description": "WhatsApp: 6591234567\nPatient: Child",
                 "start": {"dateTime": recent_start},
             },
@@ -442,6 +452,8 @@ def test_find_past_events_by_phone_searches_six_months_and_returns_newest_first(
     events = client.find_past_events_by_phone("6591234567")
 
     assert [event["id"] for event in events] == ["recent", "older"]
+    assert events[0]["service"] == "Initial evaluation"
+    assert events[0]["patient_age_group"] == "Child (0-12)"
     query = service.events.return_value.list.call_args.kwargs
     query_min = datetime.fromisoformat(query["timeMin"])
     query_max = datetime.fromisoformat(query["timeMax"])

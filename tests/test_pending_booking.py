@@ -47,6 +47,28 @@ def test_snapshot_is_independent_of_original_details():
     assert "- Time: 10:00" in record.summary
 
 
+def test_returning_booking_uses_confirmed_age_group_without_dob():
+    store = PendingBookings(clock=lambda: 0.0)
+    returning_details = details(patient_age_group="Child (0-12)")
+    returning_details.pop("child_dob")
+
+    record = store.put("whatsapp:one", returning_details)
+
+    assert "child_dob" not in record.details
+    assert record.details["patient_age_group"] == "Child (0-12)"
+    assert "- Patient age range: Child (0-12)" in record.summary
+    assert "Patient DOB" not in record.summary
+
+
+def test_returning_booking_rejects_unknown_age_group():
+    store = PendingBookings(clock=lambda: 0.0)
+    returning_details = details(patient_age_group="Child (0-13)")
+    returning_details.pop("child_dob")
+
+    with pytest.raises(ValueError, match="valid patient age range"):
+        store.put("whatsapp:one", returning_details)
+
+
 def test_booking_contact_phone_is_normalized_and_shown_in_summary():
     store = PendingBookings(clock=lambda: 0.0)
     record = store.put(

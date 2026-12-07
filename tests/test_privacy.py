@@ -334,6 +334,7 @@ async def test_natural_language_booking_reaches_calendar_with_real_details_only_
     calendar._calendar_id = "serena@test-calendar"
     calendar._tz = pytz.timezone("Asia/Singapore")
     calendar._service = MagicMock()
+    calendar._service.events().list().execute.return_value = {"items": []}
     calendar._service.freebusy().query().execute.return_value = {
         "calendars": {calendar._calendar_id: {"busy": []}},
     }
