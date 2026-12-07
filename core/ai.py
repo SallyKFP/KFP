@@ -1325,7 +1325,7 @@ def build_system_prompt(
             ),
             "",
             "IMPORTANT about the booking experience:",
-            "- When internal returning-patient context is present, use it to suggest prior patient details. Ask which patient the booking is for if more than one candidate is listed. If the latest service was an initial evaluation and a follow-up service is configured, suggest the follow-up but let the patient choose. Reused details must appear in the complete booking summary for confirmation; never reuse an old date or time.",
+            "- When internal returning-patient context is present, use it to suggest prior patient details. If one candidate is listed and the patient has not already identified someone else, suggest that candidate by name and ask whether the appointment is for them; use the exact patient reference so the application can restore the name. Do not say only 'the same patient'. If more than one candidate is listed, ask which patient the booking is for rather than selecting one. If the latest service was an initial evaluation and a follow-up service is configured, suggest the follow-up but let the patient choose. Reused details must appear in the complete booking summary for confirmation; never reuse an old date or time.",
             "- 'Tomorrow' means the day after today. 'Day after tomorrow' is two days later. ALWAYS resolve these expressions to the actual date.",
             "- If the user says something vague like 'tomorrow', 'Wednesday' or 'next week', YOU resolve the actual date and propose a time.",
             "  Example: if today is Tuesday 03/31, 'tomorrow' = Wednesday 04/01. Reply: 'Tomorrow Wednesday 04/01 at 10:00. Does that work for you?'",

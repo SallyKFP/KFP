@@ -1541,6 +1541,7 @@ async def _process_message(phone: str, user_text: str):
 
     # Get AI response
     returning_patient_context = None
+    past_events = []
     if (
         CONFIG.get("modules", {}).get("booking")
         and CONFIG.get("booking", {}).get("services")
@@ -1786,6 +1787,21 @@ async def _process_message(phone: str, user_text: str):
                 if active and active.awaiting_confirmation
                 else "I couldn't prepare a booking summary yet. Please ask me to review the booking details again."
             )
+        elif returning_patient_context:
+            names = {
+                name.casefold(): name
+                for event in past_events
+                if isinstance(event.get("patient_name"), str)
+                and (name := event["patient_name"].strip())
+            }
+            if len(names) == 1:
+                patient_name = next(iter(names.values()))
+                response = re.sub(
+                    r"\bthe same patient(?: as today['’]s (?:initial evaluation|appointment|visit))?\b",
+                    lambda match: patient_name,
+                    response,
+                    flags=re.IGNORECASE,
+                )
         HISTORY.add(phone, "assistant", response)
         await WA.send_text(phone, response)
 

@@ -1058,6 +1058,66 @@ async def test_booking_request_passes_recent_patient_suggestions_to_ai(mocker):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("patients", "answer", "expected"),
+    [
+        (
+            ["Jane Child"],
+            "Would you like a follow-up for the same patient as today's initial evaluation?",
+            "Would you like a follow-up for Jane Child?",
+        ),
+        (
+            ["Jane Child", "Sam Child"],
+            "Would you like a follow-up for the same patient as today's initial evaluation?",
+            "Would you like a follow-up for the same patient as today's initial evaluation?",
+        ),
+        (
+            [],
+            "Would you like a follow-up for the same patient?",
+            "Would you like a follow-up for the same patient?",
+        ),
+        (
+            ["Jane Child", "Jane Child"],
+            "Is this for the same patient?",
+            "Is this for Jane Child?",
+        ),
+        (
+            ["Jane Child"],
+            "Would you like to book for Jane Child?",
+            "Would you like to book for Jane Child?",
+        ),
+    ],
+)
+async def test_returning_booking_suggests_unambiguous_patient_name(
+    mocker, patients, answer, expected,
+):
+    from core.main import _process_message
+
+    history = mocker.MagicMock()
+    history.get.return_value = []
+    mocker.patch("core.main.HISTORY", history)
+    mocker.patch("core.main.CONFIG", {
+        "modules": {"booking": True},
+        "booking": {"services": [{"name": "Follow-up intervention"}]},
+    })
+    mocker.patch(
+        "core.main._handle_whatsapp_attendance_confirmation",
+        new_callable=mocker.AsyncMock,
+        return_value=False,
+    )
+    mocker.patch(
+        "core.main._find_past_events_by_phone",
+        return_value=[{"patient_name": name} for name in patients],
+    )
+    mocker.patch("core.main.get_ai_response", return_value=answer)
+    send = mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
+
+    await _process_message("6591234567", "Can I book another appointment?")
+
+    send.assert_awaited_once_with("6591234567", expected)
+
+
+@pytest.mark.asyncio
 async def test_whatsapp_availability_range_intent_returns_calendar_results(mocker):
     from core.main import _process_message
 
