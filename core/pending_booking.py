@@ -25,8 +25,8 @@ BOOKING_FIELDS = (
 OBSERVATIONS_INSTRUCTION = (
     "Optional: To share general observations or concerns about your child with the "
     "consultant, reply NOTE: followed by your message. Please do not include specific "
-    "or sensitive health details. Your note will be included in the consultant's "
-    "calendar appointment."
+    "or sensitive health details. Your note will be provided to the consultant "
+    "prior to the appointment."
 )
 
 _GENERAL_ACTIVITY = re.compile(

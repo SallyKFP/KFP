@@ -103,7 +103,7 @@ def test_optional_observations_are_reviewed_replaced_and_removed():
     store = PendingBookings(clock=lambda: 0.0)
     record = store.put("whatsapp:one", details())
     assert "sensitive health details" in record.summary
-    assert "calendar appointment" in record.summary
+    assert "Your note will be provided to the consultant prior to the appointment." in record.summary
     assert "observations" not in record.details
     record = store.set_observations("whatsapp:one", " Enjoys playing\nwith blocks ")
     assert "observations" not in record.details
