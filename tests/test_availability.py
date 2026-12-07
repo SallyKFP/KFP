@@ -234,6 +234,39 @@ def test_slot_check_reports_when_both_consultants_are_busy(_env):
     assert "isn't available with either consultant" in reply
 
 
+def test_slot_check_clearly_reports_selected_consultant_is_unavailable(_env):
+    from modules.booking.availability import check_slot_availability
+    booking_date = _future_monday()
+    intent = {
+        "service": "Initial evaluation",
+        "date": booking_date.isoformat(),
+        "time": "10:00",
+        "consultant": "Consultant Sarah",
+    }
+
+    reply = check_slot_availability(_slot_config(), intent, lambda name: _Cal(False))
+
+    assert reply.startswith("Consultant Sarah is unavailable for Initial evaluation on ")
+    assert booking_date.strftime("%B") in reply
+    assert "at 10:00 at Main Office" in reply
+    assert "What other date and time would work?" in reply
+    assert "already booked" not in reply
+
+
+def test_slot_check_reports_unavailability_without_a_configured_consultant():
+    from modules.booking.availability import check_slot_availability
+    booking_date = _future_monday()
+    config = _slot_config()
+    config["booking"].pop("consultants")
+    intent = {"service": "Initial evaluation", "date": booking_date.isoformat(), "time": "10:00"}
+
+    reply = check_slot_availability(config, intent, lambda name: _Cal(False))
+
+    assert reply.startswith("The requested Initial evaluation on ")
+    assert "is unavailable at Main Office" in reply
+    assert "already booked" not in reply
+
+
 def test_whatsapp_prompt_has_availability_check_and_lookup():
     from core.ai import build_system_prompt
     prompt = build_system_prompt(

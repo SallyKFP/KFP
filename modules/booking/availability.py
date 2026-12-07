@@ -16,6 +16,14 @@ MAX_AVAILABILITY_RANGE_MONTHS = 3
 MAX_AVAILABILITY_RESULTS = 10
 
 
+def format_unavailable_slot(slot_text: str, location: str, consultant: str | None) -> str:
+    if consultant:
+        message = f"{consultant} is unavailable for {slot_text} at {location}."
+    else:
+        message = f"The requested {slot_text} is unavailable at {location}."
+    return f"{message} What other date and time would work? I'll check that option too."
+
+
 def _add_months(value: date, months: int) -> date:
     month_index = value.month - 1 + months
     year = value.year + month_index // 12
@@ -238,8 +246,6 @@ def check_slot_availability(
             f"{slot_text} is available at {location['name']}{consultant_text}. "
             "It isn't reserved yet. Would you like me to book it?"
         )
-    return (
-        f"{slot_text} is already booked at {location['name']}{consultant_text}. "
-        "What other date and time would work? "
-        "I'll check that option too."
+    return format_unavailable_slot(
+        slot_text, location["name"], consultant["name"] if consultant else None,
     )

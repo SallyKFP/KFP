@@ -59,7 +59,7 @@ from modules.booking.calendar import (
     patient_age_group,
     validate_booking_slot,
 )
-from modules.booking.availability import check_availability_range
+from modules.booking.availability import check_availability_range, format_unavailable_slot
 from modules.booking.consultants import (
     allocate_consultant,
     configured_consultants,
@@ -764,10 +764,8 @@ def _check_telegram_availability(
             f"{slot_text} is available at {location['name']}{consultant_text}. "
             "It isn't reserved yet. Would you like me to book it?"
         )
-    return (
-        f"{slot_text} is already booked at {location['name']}{consultant_text}. "
-        "What other date and time would work? "
-        "I'll check that option too."
+    return format_unavailable_slot(
+        slot_text, location["name"], consultant["name"] if consultant else None,
     )
 
 

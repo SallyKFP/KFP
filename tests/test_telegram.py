@@ -1593,7 +1593,8 @@ async def test_telegram_availability_intent_checks_calendar_before_reply(monkeyp
     )
 
     response = reply.await_args.args[3]
-    assert "already booked" in response
+    assert "is unavailable at Main Office" in response
+    assert "already booked" not in response
     calendar.is_slot_available.assert_called_once()
     calendar.create_event.assert_not_called()
     history.add.assert_any_call("123", "assistant", response)
