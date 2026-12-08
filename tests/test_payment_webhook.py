@@ -68,7 +68,13 @@ def test_payment_webhook_approved(mocker):
     assert event_args["duration_minutes"] == 60
     assert "location_address" not in event_args
     mock_send.assert_called_once()
-    assert "confirmed" in mock_send.call_args[0][1].lower()
+    confirmation = mock_send.call_args[0][1]
+    assert "confirmed" in confirmation.lower()
+    assert "Jane Child" in confirmation
+    assert "Cancellation policy:" in confirmation
+    assert "maximum of two adults" in confirmation
+    assert "10 minutes early" in confirmation
+    assert "5 minutes early" in confirmation
 
 
 def test_payment_webhook_rejected(mocker):

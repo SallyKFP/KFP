@@ -237,6 +237,10 @@ booking:
 
 `client.opening_hours` is used to answer time-sensitive questions about booking right now. Keep it aligned with the opening hours in `knowledge/client.txt`; this reports regular hours only and does not confirm appointment availability.
 
+After creating a booking, the confirmation includes the cancellation policy and
+the accompanying-adult and punctuality guidance from `knowledge/client.txt`.
+This confirms the booking, not attendance.
+
 WhatsApp reminders use the approved template named in `reminders.whatsapp_template`.
 The template's three body variables are populated in order with the patient name,
 consultant name, and appointment date/time. Set `language_code` to the language

@@ -15,6 +15,7 @@ from dotenv import load_dotenv
 from config.loader import load_config
 from core.ai import (
     attendance_confirmation_details,
+    booking_confirmation_guidance,
     extract_booking_intent,
     get_ai_response,
     load_knowledge,
@@ -673,7 +674,8 @@ def _create_telegram_booking(
         f"Appointment confirmed: {service['name']} for {child_name.strip()} "
         f"(parent: {parent_name.strip()}) on {booking_date.isoformat()} "
         f"at {start_time.strftime('%H:%M')}{consultant_text} at {location['address']}. "
-        f"Fee: SGD {service.get('price', 0):,}.{modification_note}"
+        f"Fee: SGD {service.get('price', 0):,}.{modification_note}\n\n"
+        f"{booking_confirmation_guidance(config, load_knowledge())}"
     )
 
 

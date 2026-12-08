@@ -236,6 +236,21 @@ def attendance_confirmation_details(knowledge: str) -> str:
     return "\n\n".join(answer for answer in answers if answer)
 
 
+def booking_confirmation_guidance(config: dict, knowledge: str) -> str:
+    policy = config.get("booking", {}).get("cancellation_policy") or (
+        "Please contact the clinic for the cancellation policy."
+    )
+    details = attendance_confirmation_details(knowledge)
+    if not all(
+        _get_faq_answer(knowledge, faq_id)
+        for faq_id in ("accompanying_adults", "appointment_punctuality")
+    ):
+        logger.warning("Appointment preparation guidance is unavailable")
+        fallback = "Please contact the clinic for accompanying-adult and arrival guidance."
+        details = f"{details}\n\n{fallback}" if details else fallback
+    return f"Cancellation policy: {policy}\n\n{details}"
+
+
 def _fee_question_answer(user_message: str, knowledge: str) -> str | None:
     if not _FEE_QUESTION_WORDS.search(user_message):
         return None

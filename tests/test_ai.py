@@ -1319,6 +1319,25 @@ def test_knowledge_includes_verified_clinic_facilities_and_access():
     assert "The clinic is fully air-conditioned." in knowledge
 
 
+def test_booking_confirmation_reports_missing_preparation_guidance(caplog):
+    from core.ai import booking_confirmation_guidance
+
+    knowledge = (
+        "FAQ ID: accompanying_adults\n"
+        "ANSWER: Maximum two adults.\n"
+        "HUMAN REVIEW REQUIRED: NO\n"
+    )
+    guidance = booking_confirmation_guidance(
+        {"booking": {"cancellation_policy": "Cancellation policy text."}},
+        knowledge,
+    )
+
+    assert "Cancellation policy text." in guidance
+    assert "Maximum two adults." in guidance
+    assert "contact the clinic for accompanying-adult and arrival guidance" in guidance
+    assert "Appointment preparation guidance is unavailable" in caplog.text
+
+
 def test_knowledge_includes_clinical_and_saturday_response_examples():
     from core.ai import load_knowledge
 

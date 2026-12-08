@@ -19,6 +19,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from config.loader import load_config
 from core.ai import (
     attendance_confirmation_details,
+    booking_confirmation_guidance,
     consultant_expertise_answer,
     extract_booking_intent,
     get_ai_response,
@@ -2383,10 +2384,11 @@ async def _handle_booking_intent(
         consultant_text = f" with {consultant_name}" if consultant_name else ""
         confirmation = (
             f"{visible_response}\n\n"
-            f"Appointment confirmed{mod_note}: {service['name']} on {booking_date.strftime('%m/%d/%Y')} "
+            f"Appointment confirmed{mod_note}: {service['name']} for {intent['child_name']} "
+            f"on {booking_date.strftime('%m/%d/%Y')} "
             f"at {booking_time.strftime('%H:%M')}{consultant_text} at {location['address']}.\n"
             f"Fee: SGD {service['price']:,}.\n\n"
-            f"Cancellation policy: {CONFIG['booking'].get('cancellation_policy', 'Please contact the clinic for the cancellation policy.')}"
+            f"{booking_confirmation_guidance(CONFIG, KNOWLEDGE)}"
             f"{modification_note}"
         )
         HISTORY.add(phone, "assistant", confirmation)
@@ -2543,10 +2545,12 @@ async def payment_webhook(request: Request):
         )
         confirmation = (
             f"Your payment has been confirmed. Appointment booked: {pending['service']} "
+            f"for {pending['child_name']} "
             f"on {pending['date']} at {pending['time']}"
             f"{consultant_text} "
             f"at {pending['location_address']}. "
-            f"See you there!{modification_note}"
+            f"See you there!{modification_note}\n\n"
+            f"{booking_confirmation_guidance(CONFIG, KNOWLEDGE)}"
         )
         await WA.send_text(phone, confirmation)
     else:

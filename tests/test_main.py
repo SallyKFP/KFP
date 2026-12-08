@@ -1985,6 +1985,7 @@ async def test_booking_intent_uses_patient_selected_consultant_calendar(mocker):
         "client": {"timezone": "Asia/Singapore"},
         "modules": {"booking": True, "payments": False},
         "booking": {
+            "cancellation_policy": "The cancellation policy applies.",
             "consultants": [
                 {"name": "Consultant One", "calendar_id": "one@calendar"},
                 {"name": "Consultant Two", "calendar_id": "two@calendar"},
@@ -2035,7 +2036,13 @@ async def test_booking_intent_uses_patient_selected_consultant_calendar(mocker):
     get_calendar.assert_any_call("Consultant Two")
     calendar_one.create_event.assert_not_called()
     calendar_two.create_event.assert_called_once()
-    assert "Appointment confirmed" in mock_send.call_args.args[1]
+    confirmation = mock_send.call_args.args[1]
+    assert "Appointment confirmed" in confirmation
+    assert "Child Example" in confirmation
+    assert "The cancellation policy applies." in confirmation
+    assert "maximum of two adults" in confirmation
+    assert "10 minutes early" in confirmation
+    assert "5 minutes early" in confirmation
 
 
 @pytest.mark.asyncio

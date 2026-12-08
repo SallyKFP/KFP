@@ -1706,6 +1706,7 @@ def test_create_telegram_booking_checks_availability_and_creates_event(monkeypat
         "client": {"timezone": "Asia/Singapore"},
         "modules": {"booking": True},
         "booking": {
+            "cancellation_policy": "The cancellation policy applies.",
             "calendar_id": "test@calendar",
             "calendar_owner_email": "owner@example.com",
             "business_hours": {"start": "09:00", "end": "18:00"},
@@ -1733,6 +1734,11 @@ def test_create_telegram_booking_checks_availability_and_creates_event(monkeypat
 
     assert "Appointment confirmed" in result
     assert "SGD 100" in result
+    assert "Child Example" in result
+    assert "The cancellation policy applies." in result
+    assert "maximum of two adults" in result
+    assert "10 minutes early" in result
+    assert "5 minutes early" in result
     calendar.create_event.assert_called_once()
     assert calendar.create_event.call_args.kwargs["telegram_chat_id"] == 12345
     assert calendar.create_event.call_args.kwargs["child_name"] == "Child Example"
