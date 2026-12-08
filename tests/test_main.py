@@ -1332,21 +1332,19 @@ async def test_yes_to_booking_information_question_does_not_confirm_reminder(moc
 
 @pytest.mark.asyncio
 async def test_whatsapp_yes_confirms_appointment_from_recent_reminder(mocker):
-    from datetime import datetime, timedelta, time
+    from datetime import datetime, timedelta
     import pytz
 
     from core.main import _handle_whatsapp_attendance_confirmation
 
     timezone = pytz.timezone("Asia/Singapore")
-    start = timezone.localize(
-        datetime.combine(datetime.now(timezone).date() + timedelta(days=2), time(9))
-    )
+    start = datetime.now(timezone) + timedelta(days=3)
     event = {
         "id": "appointment-1",
         "calendar_id": "sarah@calendar",
         "patient_name": "Jane Example",
         "date": start.strftime("%A %B %d, %Y"),
-        "time": "09:00",
+        "time": start.strftime("%H:%M"),
         "start_datetime": start.isoformat(),
         "reminder_sent_for": start.date().isoformat(),
         "attendance_confirmed_for": None,
@@ -1398,6 +1396,45 @@ async def test_whatsapp_yes_after_confirmation_deadline_does_not_confirm(mocker)
     assert handled
     calendar.mark_event_attendance_confirmed.assert_not_called()
     assert "36-hour confirmation deadline has passed" in send.call_args.args[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deadline_passed", [False, True])
+async def test_whatsapp_yes_uses_clinic_date_for_utc_appointments(mocker, deadline_passed):
+    from datetime import datetime, timedelta
+    import pytz
+
+    from core.main import _handle_whatsapp_attendance_confirmation
+
+    now = datetime.now(pytz.UTC)
+    start = now.replace(hour=18, minute=0, second=0, microsecond=0)
+    if start <= now:
+        start += timedelta(days=1)
+    if not deadline_passed:
+        start += timedelta(days=3)
+    singapore = pytz.timezone("Asia/Singapore")
+    event = {
+        "id": "appointment-1",
+        "calendar_id": "sarah@calendar",
+        "start_datetime": start.isoformat(),
+        "reminder_sent_for": start.astimezone(singapore).date().isoformat(),
+        "attendance_confirmed_for": None,
+    }
+    mocker.patch("core.main.CONFIG", {"client": {"timezone": "Asia/Singapore"}})
+    mocker.patch("core.main._find_upcoming_events_by_phone", return_value=[event])
+    calendar = mocker.MagicMock()
+    mocker.patch("core.main._calendar_client_for_event", return_value=calendar)
+    mocker.patch("core.main.HISTORY.add")
+    send = mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
+
+    assert await _handle_whatsapp_attendance_confirmation("6591234567", "YES")
+
+    if deadline_passed:
+        calendar.mark_event_attendance_confirmed.assert_not_called()
+        assert "36-hour confirmation deadline has passed" in send.call_args.args[1]
+    else:
+        calendar.mark_event_attendance_confirmed.assert_called_once_with("appointment-1")
+        assert "Attendance is confirmed" in send.call_args.args[1]
 
 
 @pytest.mark.asyncio

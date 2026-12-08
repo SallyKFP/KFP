@@ -90,6 +90,7 @@ from reminders.scheduler import (
     extract_phone_from_description,
     format_reminder_template_parameters,
     restore_reminder_lifecycles,
+    reminder_awaiting_confirmation,
     reminder_confirmation_deadline_passed,
     run_attendance_sync,
     run_daily_reminders,
@@ -713,7 +714,7 @@ async def lifespan(app: FastAPI):
             if calendars:
                 await _restore_whatsapp_reminder_lifecycles(calendars[0]._service)
         except Exception:
-            logger.exception("Could not restore pending WhatsApp reminder lifecycles")
+            logger.error("Could not restore pending WhatsApp reminder lifecycles")
         reminder_task = asyncio.create_task(_run_daily_reminders())
         timezone = CONFIG.get("client", {}).get("timezone", "Asia/Singapore")
         logger.info('WhatsApp daily reminders scheduled')
@@ -731,7 +732,7 @@ async def lifespan(app: FastAPI):
 
                     await run_attendance_sync(CONFIG, calendars[0]._service, restore)
                 except Exception:
-                    logger.exception("Could not start attendance synchronization")
+                    logger.error("Could not start attendance synchronization")
                     await asyncio.sleep(60)
 
         attendance_task = asyncio.create_task(sync_attendance())
@@ -1974,9 +1975,9 @@ async def _handle_whatsapp_attendance_confirmation(phone: str, user_text: str) -
         pending_events = [
             event
             for event in await asyncio.to_thread(_find_upcoming_events_by_phone, phone)
-            if event.get("reminder_sent_for")
-            and event.get("reminder_sent_for") == event.get("start_datetime", "")[:10]
-            and event.get("attendance_confirmed_for") != event.get("reminder_sent_for")
+            if reminder_awaiting_confirmation(
+                event, CONFIG.get("client", {}).get("timezone", "UTC")
+            )
         ]
     except Exception:
         logger.error('Could not check pending WhatsApp reminders')

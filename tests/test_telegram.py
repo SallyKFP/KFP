@@ -188,7 +188,12 @@ async def test_telegram_scheduler_not_started_when_reminders_disabled(monkeypatc
 async def test_running_telegram_bot_owns_scheduler_and_cleans_up_on_polling_exit(monkeypatch):
     import asyncio
 
-    config = {"modules": {"reminders": True}, "client": {"timezone": "Asia/Singapore"}}
+    config = {
+        "modules": {"reminders": True},
+        "client": {"timezone": "Asia/Singapore"},
+        "booking": {"calendar_id": "test@calendar"},
+        "reminders": {"message_template": "Reminder for {patient}"},
+    }
     monkeypatch.setattr("core.telegram._calendar_client", lambda _config: MagicMock())
     monkeypatch.setattr(
         "core.telegram.restore_reminder_lifecycles",
@@ -196,6 +201,8 @@ async def test_running_telegram_bot_owns_scheduler_and_cleans_up_on_polling_exit
     )
     monkeypatch.setattr("core.telegram.load_config", lambda: config)
     monkeypatch.setattr("core.telegram.load_knowledge", lambda: "")
+    monkeypatch.setattr("core.telegram.warm_privacy", lambda *_args: None)
+    monkeypatch.setattr("core.telegram.run_attendance_sync", AsyncMock())
     monkeypatch.setattr("core.telegram.get_history", MagicMock())
     started = asyncio.Event()
     stopped = asyncio.Event()
@@ -227,6 +234,12 @@ async def test_running_telegram_bot_owns_scheduler_and_cleans_up_on_polling_exit
 @pytest.mark.asyncio
 async def test_run_bot_retries_after_polling_conflict_then_polls(monkeypatch):
     calls = {"getUpdates": 0}
+    config = {
+        "modules": {"reminders": True},
+        "client": {"timezone": "Asia/Singapore"},
+        "booking": {"calendar_id": "test@calendar"},
+        "reminders": {"message_template": "Reminder for {patient}"},
+    }
 
     async def daily(_timezone, _channel, _send):
         await asyncio.Event().wait()
@@ -236,6 +249,11 @@ async def test_run_bot_retries_after_polling_conflict_then_polls(monkeypatch):
         "core.telegram.restore_reminder_lifecycles",
         AsyncMock(),
     )
+    monkeypatch.setattr("core.telegram.load_config", lambda: config)
+    monkeypatch.setattr("core.telegram.load_knowledge", lambda: "")
+    monkeypatch.setattr("core.telegram.warm_privacy", lambda *_args: None)
+    monkeypatch.setattr("core.telegram.get_history", MagicMock())
+    monkeypatch.setattr("core.telegram.run_attendance_sync", AsyncMock())
 
     async def request(_client, _token, method, **_kwargs):
         if method == "getMe":
@@ -453,15 +471,13 @@ def test_parse_allowed_user_ids_requires_at_least_one_id():
 @pytest.mark.asyncio
 async def test_telegram_yes_confirms_appointment_from_recent_reminder(monkeypatch):
     timezone = pytz.timezone("Asia/Singapore")
-    start = timezone.localize(
-        datetime.combine(datetime.now(timezone).date() + timedelta(days=2), time(9))
-    )
+    start = datetime.now(timezone) + timedelta(days=3)
     event = {
         "id": "appointment-1",
         "calendar_id": "serena@calendar",
         "patient_name": "Jane Example",
         "date": start.strftime("%A %B %d, %Y"),
-        "time": "09:00",
+        "time": start.strftime("%H:%M"),
         "start_datetime": start.isoformat(),
         "reminder_sent_for": start.date().isoformat(),
         "attendance_confirmed_for": None,

@@ -72,6 +72,7 @@ from reminders.scheduler import (
     extract_telegram_chat_id_from_description,
     format_cancellation_deadline,
     format_reminder_message,
+    reminder_awaiting_confirmation,
     reminder_confirmation_deadline_passed,
     restore_reminder_lifecycles,
     run_attendance_sync,
@@ -357,9 +358,9 @@ def _pending_telegram_confirmation_events(config: dict, chat_id: int) -> list[di
     return [
         event
         for event in _find_telegram_events(config, chat_id)
-        if event.get("reminder_sent_for")
-        and event.get("reminder_sent_for") == event.get("start_datetime", "")[:10]
-        and event.get("attendance_confirmed_for") != event.get("reminder_sent_for")
+        if reminder_awaiting_confirmation(
+            event, config.get("client", {}).get("timezone", "UTC")
+        )
     ]
 
 
@@ -1877,7 +1878,7 @@ async def _telegram_reminder_schedule(token: str, config: dict):
                 should_send=_reminder_allowed,
             )
         except Exception:
-            logger.exception("Could not restore pending Telegram reminder lifecycles")
+            logger.error("Could not restore pending Telegram reminder lifecycles")
 
         async def restore():
             await restore_reminder_lifecycles(

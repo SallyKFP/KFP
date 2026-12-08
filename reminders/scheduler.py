@@ -163,6 +163,21 @@ def reminder_confirmation_deadline_passed(
     return current_time.astimezone(pytz.UTC) >= deadline_utc
 
 
+def reminder_awaiting_confirmation(event: dict, timezone: str) -> bool:
+    reminder_date = event.get("reminder_sent_for")
+    start_raw = event.get("start_datetime")
+    if not reminder_date or not start_raw:
+        return False
+    start = datetime.fromisoformat(start_raw)
+    if start.tzinfo is None:
+        raise ValueError("Appointment start time has no timezone")
+    start_date = start.astimezone(pytz.timezone(timezone)).date().isoformat()
+    return (
+        reminder_date == start_date
+        and event.get("attendance_confirmed_for") != start_date
+    )
+
+
 def _event_is_unconfirmed(event: dict, channel: str, timezone: str) -> bool:
     start = _event_start(event)
     start_date = start.astimezone(pytz.timezone(timezone)).date().isoformat()
@@ -304,7 +319,7 @@ async def _run_reminder_lifecycle(
                     continue
                 if exc.resp.status not in {429, 500, 502, 503, 504}:
                     raise
-                logger.exception(
+                logger.error(
                     "Temporary Calendar error auto-cancelling unconfirmed event; retrying"
                 )
                 await asyncio.sleep(60)
@@ -316,7 +331,7 @@ async def _run_reminder_lifecycle(
             try:
                 await send_cancellation(current_event, consultant_name, deadline)
             except Exception:
-                logger.exception("Could not send %s auto-cancellation notice", channel)
+                logger.error("Could not send auto-cancellation notice")
 
     deadline_utc = deadline.astimezone(pytz.UTC)
     if datetime.now(pytz.UTC) >= deadline_utc:
@@ -346,7 +361,7 @@ async def _run_reminder_lifecycle(
                         channel,
                     )
                 except Exception:
-                    logger.exception("Could not send second %s reminder", channel)
+                    logger.error("Could not send second reminder")
 
     seconds_until_deadline = max(
         0,
@@ -391,12 +406,7 @@ def schedule_reminder_lifecycle(
         if _reminder_lifecycle_tasks.get(key) is completed:
             _reminder_lifecycle_tasks.pop(key, None)
         if not completed.cancelled() and completed.exception() is not None:
-            logger.error(
-                "Reminder lifecycle failed for %s event %s: %s",
-                channel,
-                event["id"],
-                completed.exception(),
-            )
+            logger.error("Reminder lifecycle failed")
 
     task.add_done_callback(report_failure)
 
@@ -445,7 +455,7 @@ async def restore_reminder_lifecycles(
                             consultant_name, send_second_reminder, send_cancellation, should_send,
                         )
                 except ValueError:
-                    logger.exception("Could not restore reminder for event %s", event.get("id"))
+                    logger.error("Could not restore reminder for an event")
             page_token = events.get("nextPageToken")
             if not page_token:
                 break
@@ -463,7 +473,7 @@ async def run_attendance_sync(
                 sync_appointment_attendance(calendar_service, calendar_id, timezone)
             await restore()
         except Exception:
-            logger.exception("Attendance synchronization failed")
+            logger.error("Attendance synchronization failed")
         await asyncio.sleep(60)
 
 

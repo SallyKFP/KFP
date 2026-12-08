@@ -91,7 +91,7 @@ def sync_appointment_attendance(service, calendar_id: str, timezone) -> None:
                 if body:
                     _patch_event(service, calendar_id, event, body)
             except Exception:
-                logger.exception("Could not sync attendance for calendar event %s", event.get("id"))
+                logger.error("Could not sync attendance for a calendar event")
         page_token = response.get("nextPageToken")
         if not page_token:
             return

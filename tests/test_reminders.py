@@ -168,6 +168,24 @@ def test_confirmation_deadline_uses_exact_36_hour_cutoff():
     )
 
 
+def test_reminder_confirmation_uses_clinic_date_for_utc_event():
+    from reminders.scheduler import reminder_awaiting_confirmation
+
+    event = {
+        "start_datetime": "2027-01-02T18:00:00+00:00",
+        "reminder_sent_for": "2027-01-03",
+        "attendance_confirmed_for": None,
+    }
+
+    assert reminder_awaiting_confirmation(event, "Asia/Singapore")
+    assert not reminder_awaiting_confirmation(
+        {**event, "attendance_confirmed_for": "2027-01-03"}, "Asia/Singapore"
+    )
+    assert not reminder_awaiting_confirmation(
+        {**event, "reminder_sent_for": "2027-01-02"}, "Asia/Singapore"
+    )
+
+
 def test_initial_reminder_is_skipped_when_second_would_miss_cutoff():
     import reminders.scheduler as scheduler
 
