@@ -188,6 +188,85 @@ def test_initial_reminder_is_skipped_when_second_would_miss_cutoff():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("channel", ["whatsapp", "telegram"])
+@pytest.mark.parametrize("hours_until_start", [50, 55])
+async def test_followup_is_39_hours_before_appointment_and_cancellation_is_at_36(
+    monkeypatch, channel, hours_until_start
+):
+    import reminders.scheduler as scheduler
+
+    current = [datetime(2027, 3, 10, 0, 0, tzinfo=pytz.UTC)]
+    start = (current[0] + timedelta(hours=hours_until_start)).astimezone(
+        pytz.timezone("Asia/Singapore")
+    )
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return current[0].astimezone(tz) if tz else current[0].replace(tzinfo=None)
+
+    async def advance(seconds):
+        current[0] += timedelta(seconds=seconds)
+
+    monkeypatch.setattr(scheduler, "datetime", FrozenDateTime)
+    monkeypatch.setattr(scheduler.asyncio, "sleep", advance)
+    event = make_mock_event(
+        "Consultation - Jane",
+        "Patient: Jane\nPhone: 6591234567\nTelegram Chat ID: 12345",
+        start.isoformat(),
+    )
+    event["extendedProperties"] = {"private": {
+        f"{channel}_reminder_sent_for": start.date().isoformat(),
+        f"{channel}_reminder_sent_at": (current[0] - timedelta(hours=10)).isoformat(),
+        f"{channel}_reminder_start_at": start.isoformat(),
+    }}
+    service = MagicMock()
+    service.events().get().execute.return_value = event
+    sent = []
+
+    async def second(_event, _consultant, deadline):
+        sent.append(("followup", current[0], deadline))
+
+    async def cancellation(_event, _consultant, deadline):
+        sent.append(("cancellation", current[0], deadline))
+
+    await scheduler._run_reminder_lifecycle(
+        {"client": {"timezone": "Asia/Singapore"}}, service, "test@calendar", event,
+        channel, "", second, cancellation, None,
+    )
+
+    assert sent == [
+        ("followup", start - timedelta(hours=39), start - timedelta(hours=36)),
+        ("cancellation", start - timedelta(hours=36), start - timedelta(hours=36)),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_legacy_reminder_without_timestamp_gets_39_hour_followup(monkeypatch):
+    import reminders.scheduler as scheduler
+
+    now = datetime.now(pytz.UTC)
+    start = now + timedelta(hours=38)
+    event = make_mock_event(
+        "Consultation - Jane", "Patient: Jane\nPhone: 6591234567", start.isoformat()
+    )
+    event["extendedProperties"] = {"private": {
+        "whatsapp_reminder_sent_for": start.date().isoformat(),
+    }}
+    service = MagicMock()
+    service.events().get().execute.return_value = event
+    monkeypatch.setattr(scheduler.asyncio, "sleep", AsyncMock())
+    second = AsyncMock()
+
+    await scheduler._run_reminder_lifecycle(
+        {"client": {"timezone": "UTC"}}, service, "test@calendar", event,
+        "whatsapp", "", second, AsyncMock(), None,
+    )
+
+    second.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_reminder_lifecycle_sends_followup_and_auto_cancels_unconfirmed_event(
     monkeypatch,
 ):

@@ -278,7 +278,6 @@ async def _run_reminder_lifecycle(
     private_properties = event.get("extendedProperties", {}).get("private", {})
     if not _event_is_unconfirmed(event, channel, timezone):
         return
-    first_sent_at = private_properties.get(f"{channel}_reminder_sent_at")
     second_sent_at = private_properties.get(f"{channel}_second_reminder_sent_at")
     deadline = _confirmation_deadline(event, timezone)
 
@@ -324,12 +323,9 @@ async def _run_reminder_lifecycle(
         await cancel_if_unconfirmed()
         return
 
-    if first_sent_at and not second_sent_at:
-        second_due_utc = (
-            datetime.fromisoformat(first_sent_at) + timedelta(hours=3)
-        ).astimezone(pytz.UTC)
-        next_action = min(second_due_utc, deadline_utc)
-        seconds = max(0, (next_action - datetime.now(pytz.UTC)).total_seconds())
+    if not second_sent_at:
+        second_due_utc = deadline_utc - timedelta(hours=3)
+        seconds = max(0, (second_due_utc - datetime.now(pytz.UTC)).total_seconds())
         if seconds:
             await asyncio.sleep(seconds)
 

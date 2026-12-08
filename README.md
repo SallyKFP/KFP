@@ -34,7 +34,7 @@ Service businesses -- dentists, nutritionists, physiotherapists, salons -- lose 
 | **Full lifecycle** | Create, cancel, and modify appointments |
 | **Returning patients** | Suggests details from recent appointments matched by WhatsApp number; patients confirm before booking |
 | **Smart dates** | "tomorrow", "next Wednesday", "next week" resolved to real dates |
-| **Reminders** | Initial reminder, 3-hour unconfirmed follow-up, and automatic no-fee cancellation at 36 hours |
+| **Reminders** | Initial reminder, unconfirmed follow-up at 39 hours, and automatic no-fee cancellation at 36 hours |
 | **Payments** | Optional Mercado Pago integration with checkout links |
 | **Multi-client ready** | YAML config + knowledge base per business, no code changes |
 | **Resilient state** | Redis in production, in-memory fallback for development |
@@ -248,8 +248,8 @@ code for that approved template (for example, `en` or `en_US`); it must match
 the template's configured language.
 
 The initial reminder is sent for appointments two local calendar days ahead. If
-attendance is still unconfirmed, a second reminder is sent three hours after the
-first and includes the appointment's exact 36-hour cancellation deadline. An
+attendance is still unconfirmed, a second reminder is sent 39 hours before the
+appointment and includes the exact 36-hour cancellation deadline. An
 appointment with a successfully sent initial reminder is automatically removed
 from Google Calendar at that deadline if still unconfirmed; this automatic
 cancellation does not incur a fee. The follow-up and cancellation messages use
