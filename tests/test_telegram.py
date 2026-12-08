@@ -4,7 +4,7 @@ from datetime import date, datetime, time, timedelta
 
 import pytest
 import pytz
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import core.telegram as telegram
 from core.handover import StaffHandoverRequired
@@ -137,9 +137,19 @@ async def test_telegram_scheduler_runs_without_whatsapp_credentials(monkeypatch)
         "WHATSAPP_APP_SECRET", "WHATSAPP_VERIFY_TOKEN",
     ):
         monkeypatch.delenv(name, raising=False)
-    config = {"modules": {"reminders": True}, "client": {"timezone": "Asia/Singapore"}}
+    config = {
+        "modules": {"reminders": True},
+        "client": {"timezone": "Asia/Singapore"},
+        "reminders": {"message_template": "Reminder for {patient}"},
+    }
     sent = AsyncMock(return_value=1)
-    monkeypatch.setattr("core.telegram.run_telegram_reminders", sent)
+    calendar = MagicMock()
+    monkeypatch.setattr("core.telegram._calendar_client", lambda _config: calendar)
+    monkeypatch.setattr(
+        "core.telegram.restore_reminder_lifecycles",
+        AsyncMock(),
+    )
+    monkeypatch.setattr("core.telegram.send_telegram_reminders_with_token", sent)
     started = asyncio.Event()
     stopped = asyncio.Event()
 
@@ -156,7 +166,12 @@ async def test_telegram_scheduler_runs_without_whatsapp_credentials(monkeypatch)
     monkeypatch.setattr("core.telegram.run_daily_reminders", daily)
     async with telegram._telegram_reminder_schedule("test-token", config):
         await asyncio.wait_for(started.wait(), timeout=1)
-        sent.assert_awaited_once_with("test-token", config)
+        sent.assert_awaited_once_with(
+            "test-token",
+            config,
+            calendar._service,
+            schedule_followup=ANY,
+        )
     assert stopped.is_set()
 
 
@@ -174,6 +189,11 @@ async def test_running_telegram_bot_owns_scheduler_and_cleans_up_on_polling_exit
     import asyncio
 
     config = {"modules": {"reminders": True}, "client": {"timezone": "Asia/Singapore"}}
+    monkeypatch.setattr("core.telegram._calendar_client", lambda _config: MagicMock())
+    monkeypatch.setattr(
+        "core.telegram.restore_reminder_lifecycles",
+        AsyncMock(),
+    )
     monkeypatch.setattr("core.telegram.load_config", lambda: config)
     monkeypatch.setattr("core.telegram.load_knowledge", lambda: "")
     monkeypatch.setattr("core.telegram.get_history", MagicMock())
@@ -210,6 +230,12 @@ async def test_run_bot_retries_after_polling_conflict_then_polls(monkeypatch):
 
     async def daily(_timezone, _channel, _send):
         await asyncio.Event().wait()
+
+    monkeypatch.setattr("core.telegram._calendar_client", lambda _config: MagicMock())
+    monkeypatch.setattr(
+        "core.telegram.restore_reminder_lifecycles",
+        AsyncMock(),
+    )
 
     async def request(_client, _token, method, **_kwargs):
         if method == "getMe":
@@ -426,14 +452,18 @@ def test_parse_allowed_user_ids_requires_at_least_one_id():
 
 @pytest.mark.asyncio
 async def test_telegram_yes_confirms_appointment_from_recent_reminder(monkeypatch):
+    timezone = pytz.timezone("Asia/Singapore")
+    start = timezone.localize(
+        datetime.combine(datetime.now(timezone).date() + timedelta(days=2), time(9))
+    )
     event = {
         "id": "appointment-1",
         "calendar_id": "serena@calendar",
         "patient_name": "Jane Example",
-        "date": "Tuesday November 10, 2026",
+        "date": start.strftime("%A %B %d, %Y"),
         "time": "09:00",
-        "start_datetime": "2026-11-10T09:00:00+08:00",
-        "reminder_sent_for": "2026-11-10",
+        "start_datetime": start.isoformat(),
+        "reminder_sent_for": start.date().isoformat(),
         "attendance_confirmed_for": None,
     }
     monkeypatch.setattr(
@@ -1250,6 +1280,40 @@ async def test_yes_to_booking_information_question_does_not_confirm_reminder(mon
     )
     attendance.assert_not_awaited()
     ai.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_telegram_yes_after_confirmation_deadline_does_not_confirm(monkeypatch):
+    start = datetime.now(pytz.UTC) + timedelta(hours=30)
+    event = {
+        "id": "appointment-1",
+        "calendar_id": "serena@calendar",
+        "start_datetime": start.isoformat(),
+        "reminder_sent_for": start.astimezone(
+            pytz.timezone("Asia/Singapore")
+        ).date().isoformat(),
+        "reminder_sent_at": (datetime.now(pytz.UTC) - timedelta(hours=4)).isoformat(),
+        "attendance_confirmed_for": None,
+    }
+    monkeypatch.setattr(
+        "core.telegram._pending_telegram_confirmation_events",
+        lambda _config, _chat_id: [event],
+    )
+    calendar = MagicMock()
+    monkeypatch.setattr("core.telegram._calendar_client_for_event", lambda *_args: calendar)
+    reply = AsyncMock()
+    monkeypatch.setattr("core.telegram._reply_to_message", reply)
+
+    response = await _handle_telegram_attendance_confirmation(
+        None,
+        "token",
+        123,
+        {"client": {"timezone": "Asia/Singapore"}},
+        "YES",
+    )
+
+    assert response and "36-hour confirmation deadline has passed" in response
+    calendar.mark_event_attendance_confirmed.assert_not_called()
 
 
 @pytest.mark.asyncio

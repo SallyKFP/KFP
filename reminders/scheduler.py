@@ -5,11 +5,14 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime, time, timedelta
 
 import pytz
+from googleapiclient.errors import HttpError
 
 from core.confirmation import REMINDER_CONFIRMATION_INSTRUCTION
+from modules.booking.calendar import event_attendance_confirmed, sync_appointment_attendance
 from modules.booking.consultants import configured_consultants
 
 logger = logging.getLogger(__name__)
+_reminder_lifecycle_tasks: dict[tuple[str, str, str], asyncio.Task] = {}
 
 
 def seconds_until_next_reminder(now: datetime, timezone: str) -> float:
@@ -74,6 +77,9 @@ def format_reminder_message(
     template: str,
     event: dict,
     consultant_name: str = "",
+    *,
+    confirmation_required: bool = True,
+    additional_message: str = "",
 ) -> str:
     date_str, time_str = _reminder_date_time(event)
 
@@ -92,14 +98,19 @@ def format_reminder_message(
         patient=patient_name,
         consultant=consultant_name,
     )
-    if REMINDER_CONFIRMATION_INSTRUCTION not in message:
+    if confirmation_required and REMINDER_CONFIRMATION_INSTRUCTION not in message:
         message = f"{message.rstrip()}\n\n{REMINDER_CONFIRMATION_INSTRUCTION}"
+    elif not confirmation_required:
+        message = message.replace(REMINDER_CONFIRMATION_INSTRUCTION, "").rstrip()
+    if additional_message:
+        message = f"{message.rstrip()}\n\n{additional_message}"
     return message
 
 
 def format_reminder_template_parameters(
     event: dict,
     consultant_name: str = "",
+    cancellation_deadline: datetime | None = None,
 ) -> list[str]:
     date_str, time_str = _reminder_date_time(event)
 
@@ -109,7 +120,70 @@ def format_reminder_template_parameters(
             f"Unable to determine patient name for event: {event.get('summary', '')}"
         )
 
-    return [patient_name, consultant_name, f"{date_str}, {time_str}"]
+    parameters = [patient_name, consultant_name, f"{date_str}, {time_str}"]
+    if cancellation_deadline is not None:
+        parameters.append(format_cancellation_deadline(cancellation_deadline))
+    return parameters
+
+
+def format_cancellation_deadline(deadline: datetime) -> str:
+    return deadline.strftime("%A, %d %B %Y at %H:%M")
+
+
+def _event_start(event: dict) -> datetime:
+    start_raw = event.get("start", {}).get("dateTime", "")
+    if not start_raw:
+        raise ValueError(f"Event has no appointment start time: {event.get('id', '')}")
+    start = datetime.fromisoformat(start_raw)
+    if start.tzinfo is None:
+        raise ValueError(f"Event start time has no timezone: {event.get('id', '')}")
+    return start
+
+
+def _confirmation_deadline(event: dict, timezone: str) -> datetime:
+    start_utc = _event_start(event).astimezone(pytz.UTC)
+    return (start_utc - timedelta(hours=36)).astimezone(pytz.timezone(timezone))
+
+
+def _initial_reminder_is_timely(event: dict, timezone: str) -> bool:
+    deadline_utc = _confirmation_deadline(event, timezone).astimezone(pytz.UTC)
+    return datetime.now(pytz.UTC) + timedelta(hours=3) < deadline_utc
+
+
+def reminder_confirmation_deadline_passed(
+    event: dict,
+    timezone: str,
+    now: datetime | None = None,
+) -> bool:
+    if not event.get("reminder_sent_for") or not event.get("start_datetime"):
+        return False
+    start = datetime.fromisoformat(event["start_datetime"])
+    deadline_utc = (start.astimezone(pytz.UTC) - timedelta(hours=36))
+    current_time = now or datetime.now(pytz.UTC)
+    return current_time.astimezone(pytz.UTC) >= deadline_utc
+
+
+def _event_is_unconfirmed(event: dict, channel: str, timezone: str) -> bool:
+    start = _event_start(event)
+    start_date = start.astimezone(pytz.timezone(timezone)).date().isoformat()
+    private_properties = event.get("extendedProperties", {}).get("private", {})
+    recorded_start = private_properties.get(f"{channel}_reminder_start_at")
+    return (
+        private_properties.get(f"{channel}_reminder_sent_for") == start_date
+        and (
+            not recorded_start
+            or datetime.fromisoformat(recorded_start) == start
+        )
+        and not event_attendance_confirmed(event, pytz.timezone(timezone))
+    )
+
+
+def _event_contact_id(event: dict, channel: str) -> str | None:
+    description = event.get("description", "")
+    if channel == "whatsapp":
+        return extract_phone_from_description(description)
+    chat_id = extract_telegram_chat_id_from_description(description)
+    return str(chat_id) if chat_id is not None else None
 
 
 def _reminder_window(config: dict) -> tuple[datetime, datetime]:
@@ -138,11 +212,37 @@ def _mark_reminder_sent(
     event: dict,
     channel: str,
     appointment_date: str,
-) -> None:
+) -> datetime:
+    sent_at = datetime.now(pytz.UTC)
     private_properties = dict(
         event.get("extendedProperties", {}).get("private", {})
     )
     private_properties[f"{channel}_reminder_sent_for"] = appointment_date
+    private_properties[f"{channel}_reminder_sent_at"] = sent_at.isoformat()
+    private_properties[f"{channel}_reminder_start_at"] = event["start"]["dateTime"]
+    calendar_service.events().patch(
+        calendarId=calendar_id,
+        eventId=event["id"],
+        body={"extendedProperties": {"private": private_properties}},
+    ).execute()
+    event.setdefault("extendedProperties", {})["private"] = private_properties
+    return sent_at
+
+
+def _mark_second_reminder_sent(
+    calendar_service,
+    calendar_id: str,
+    event: dict,
+    channel: str,
+) -> None:
+    current_event = _get_event(calendar_service, calendar_id, event["id"])
+    if current_event is None:
+        return
+    sent_at = datetime.now(pytz.UTC).isoformat()
+    private_properties = dict(
+        current_event.get("extendedProperties", {}).get("private", {})
+    )
+    private_properties[f"{channel}_second_reminder_sent_at"] = sent_at
     calendar_service.events().patch(
         calendarId=calendar_id,
         eventId=event["id"],
@@ -150,7 +250,234 @@ def _mark_reminder_sent(
     ).execute()
 
 
-async def send_reminders(config: dict, calendar_service, wa_client, should_send=None) -> int:
+def _get_event(calendar_service, calendar_id: str, event_id: str) -> dict | None:
+    try:
+        event = calendar_service.events().get(
+            calendarId=calendar_id,
+            eventId=event_id,
+        ).execute()
+    except HttpError as exc:
+        if exc.resp.status == 404:
+            return None
+        raise
+    return None if event.get("status") == "cancelled" else event
+
+
+async def _run_reminder_lifecycle(
+    config: dict,
+    calendar_service,
+    calendar_id: str,
+    event: dict,
+    channel: str,
+    consultant_name: str,
+    send_second_reminder: Callable[[dict, str, datetime], Awaitable[None]],
+    send_cancellation: Callable[[dict, str, datetime], Awaitable[None]],
+    should_send: Callable[[str, str], Awaitable[bool]] | None,
+) -> None:
+    timezone = config["client"].get("timezone", "UTC")
+    private_properties = event.get("extendedProperties", {}).get("private", {})
+    if not _event_is_unconfirmed(event, channel, timezone):
+        return
+    first_sent_at = private_properties.get(f"{channel}_reminder_sent_at")
+    second_sent_at = private_properties.get(f"{channel}_second_reminder_sent_at")
+    deadline = _confirmation_deadline(event, timezone)
+
+    async def cancel_if_unconfirmed() -> None:
+        while True:
+            try:
+                current_event = _get_event(calendar_service, calendar_id, event["id"])
+                if current_event is None or not _event_is_unconfirmed(
+                    current_event, channel, timezone
+                ):
+                    return
+                request = calendar_service.events().delete(
+                    calendarId=calendar_id,
+                    eventId=event["id"],
+                )
+                if current_event.get("etag"):
+                    request.headers["If-Match"] = current_event["etag"]
+                request.execute()
+                break
+            except HttpError as exc:
+                if exc.resp.status == 404:
+                    return
+                if exc.resp.status == 412:
+                    continue
+                if exc.resp.status not in {429, 500, 502, 503, 504}:
+                    raise
+                logger.exception(
+                    "Temporary Calendar error auto-cancelling unconfirmed event; retrying"
+                )
+                await asyncio.sleep(60)
+        logger.info("Unconfirmed appointment auto-cancelled at the 36-hour deadline")
+        contact_id = _event_contact_id(current_event, channel)
+        if contact_id is not None and (
+            should_send is None or await should_send(channel, contact_id)
+        ):
+            try:
+                await send_cancellation(current_event, consultant_name, deadline)
+            except Exception:
+                logger.exception("Could not send %s auto-cancellation notice", channel)
+
+    deadline_utc = deadline.astimezone(pytz.UTC)
+    if datetime.now(pytz.UTC) >= deadline_utc:
+        await cancel_if_unconfirmed()
+        return
+
+    if first_sent_at and not second_sent_at:
+        second_due_utc = (
+            datetime.fromisoformat(first_sent_at) + timedelta(hours=3)
+        ).astimezone(pytz.UTC)
+        next_action = min(second_due_utc, deadline_utc)
+        seconds = max(0, (next_action - datetime.now(pytz.UTC)).total_seconds())
+        if seconds:
+            await asyncio.sleep(seconds)
+
+        current_event = _get_event(calendar_service, calendar_id, event["id"])
+        if current_event is None or not _event_is_unconfirmed(current_event, channel, timezone):
+            return
+        if datetime.now(pytz.UTC) < deadline_utc:
+            contact_id = _event_contact_id(current_event, channel)
+            if contact_id is not None and (
+                should_send is None or await should_send(channel, contact_id)
+            ):
+                try:
+                    await send_second_reminder(current_event, consultant_name, deadline)
+                    _mark_second_reminder_sent(
+                        calendar_service,
+                        calendar_id,
+                        current_event,
+                        channel,
+                    )
+                except Exception:
+                    logger.exception("Could not send second %s reminder", channel)
+
+    seconds_until_deadline = max(
+        0,
+        (deadline_utc - datetime.now(pytz.UTC)).total_seconds(),
+    )
+    if seconds_until_deadline:
+        await asyncio.sleep(seconds_until_deadline)
+    await cancel_if_unconfirmed()
+
+
+def schedule_reminder_lifecycle(
+    config: dict,
+    calendar_service,
+    calendar_id: str,
+    event: dict,
+    channel: str,
+    consultant_name: str,
+    send_second_reminder: Callable[[dict, str, datetime], Awaitable[None]],
+    send_cancellation: Callable[[dict, str, datetime], Awaitable[None]],
+    should_send: Callable[[str, str], Awaitable[bool]] | None = None,
+) -> None:
+    key = (channel, calendar_id, event["id"])
+    existing = _reminder_lifecycle_tasks.get(key)
+    if existing is not None and not existing.done():
+        return
+    task = asyncio.create_task(
+        _run_reminder_lifecycle(
+            config,
+            calendar_service,
+            calendar_id,
+            event,
+            channel,
+            consultant_name,
+            send_second_reminder,
+            send_cancellation,
+            should_send,
+        )
+    )
+    _reminder_lifecycle_tasks[key] = task
+
+    def report_failure(completed: asyncio.Task) -> None:
+        if _reminder_lifecycle_tasks.get(key) is completed:
+            _reminder_lifecycle_tasks.pop(key, None)
+        if not completed.cancelled() and completed.exception() is not None:
+            logger.error(
+                "Reminder lifecycle failed for %s event %s: %s",
+                channel,
+                event["id"],
+                completed.exception(),
+            )
+
+    task.add_done_callback(report_failure)
+
+
+async def cancel_reminder_lifecycles(channel: str) -> None:
+    tasks = [
+        task
+        for (task_channel, _, _), task in _reminder_lifecycle_tasks.items()
+        if task_channel == channel and not task.done()
+    ]
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def restore_reminder_lifecycles(
+    config: dict,
+    calendar_service,
+    channel: str,
+    send_second_reminder: Callable[[dict, str, datetime], Awaitable[None]],
+    send_cancellation: Callable[[dict, str, datetime], Awaitable[None]],
+    should_send: Callable[[str, str], Awaitable[bool]] | None = None,
+) -> None:
+    timezone = pytz.timezone(config["client"].get("timezone", "UTC"))
+    now = datetime.now(timezone)
+    end = now + timedelta(days=3)
+    for calendar_id, consultant_name in _calendars(config):
+        page_token = None
+        while True:
+            events = calendar_service.events().list(
+                calendarId=calendar_id,
+                timeMin=now.isoformat(),
+                timeMax=end.isoformat(),
+                singleEvents=True,
+                orderBy="startTime",
+                pageToken=page_token,
+            ).execute()
+            for event in events.get("items", []):
+                if not event.get("start", {}).get("dateTime"):
+                    continue
+                try:
+                    if _event_is_unconfirmed(event, channel, timezone.zone):
+                        schedule_reminder_lifecycle(
+                            config, calendar_service, calendar_id, event, channel,
+                            consultant_name, send_second_reminder, send_cancellation, should_send,
+                        )
+                except ValueError:
+                    logger.exception("Could not restore reminder for event %s", event.get("id"))
+            page_token = events.get("nextPageToken")
+            if not page_token:
+                break
+
+
+async def run_attendance_sync(
+    config: dict,
+    calendar_service,
+    restore: Callable[[], Awaitable[None]],
+) -> None:
+    timezone = pytz.timezone(config["client"].get("timezone", "UTC"))
+    while True:
+        try:
+            for calendar_id, _ in _calendars(config):
+                sync_appointment_attendance(calendar_service, calendar_id, timezone)
+            await restore()
+        except Exception:
+            logger.exception("Attendance synchronization failed")
+        await asyncio.sleep(60)
+
+
+async def send_reminders(
+    config: dict,
+    calendar_service,
+    wa_client,
+    should_send=None,
+    schedule_followup: Callable[[str, dict, str], None] | None = None,
+) -> int:
     """
     Query Calendar for events two local calendar days ahead and send WhatsApp reminders.
     Returns number of reminders sent.
@@ -182,10 +509,20 @@ async def send_reminders(config: dict, calendar_service, wa_client, should_send=
             if not start_raw:
                 logger.warning('Reminder skipped because start time is missing')
                 continue
+            if not _initial_reminder_is_timely(
+                event,
+                config["client"].get("timezone", "UTC"),
+            ):
+                logger.info(
+                    "WhatsApp reminder skipped because the 36-hour deadline is too close"
+                )
+                continue
             start_date = datetime.fromisoformat(start_raw).astimezone(
                 pytz.timezone(config["client"].get("timezone", "UTC"))
             ).date().isoformat()
             private_properties = event.get("extendedProperties", {}).get("private", {})
+            if event_attendance_confirmed(event, pytz.timezone(config["client"].get("timezone", "UTC"))):
+                continue
             if private_properties.get("whatsapp_reminder_sent_for") == start_date:
                 continue
             if should_send is not None and not await should_send("whatsapp", phone):
@@ -205,13 +542,21 @@ async def send_reminders(config: dict, calendar_service, wa_client, should_send=
                 "whatsapp",
                 start_date,
             )
+            if schedule_followup is not None:
+                schedule_followup(calendar_id, event, consultant_name)
             sent += 1
             logger.info('WhatsApp reminder sent')
 
     return sent
 
 
-async def send_telegram_reminders(config: dict, calendar_service, send_message, should_send=None) -> int:
+async def send_telegram_reminders(
+    config: dict,
+    calendar_service,
+    send_message,
+    should_send=None,
+    schedule_followup: Callable[[str, dict, str], None] | None = None,
+) -> int:
     """Send reminders for events two local calendar days ahead; mark successful sends."""
     tz = pytz.timezone(config["client"].get("timezone", "America/Argentina/Buenos_Aires"))
     reminder_start, reminder_end = _reminder_window(config)
@@ -235,9 +580,16 @@ async def send_telegram_reminders(config: dict, calendar_service, send_message, 
             if not extract_patient_name(event):
                 logger.warning('Reminder skipped because patient name is missing')
                 continue
+            if not start_raw or not _initial_reminder_is_timely(event, tz.zone):
+                logger.info(
+                    "Telegram reminder skipped because the 36-hour deadline is too close"
+                )
+                continue
 
             start_date = datetime.fromisoformat(start_raw).astimezone(tz).date().isoformat()
             private_properties = event.get("extendedProperties", {}).get("private", {})
+            if event_attendance_confirmed(event, tz):
+                continue
             if private_properties.get("telegram_reminder_sent_for") == start_date:
                 continue
 
@@ -255,6 +607,8 @@ async def send_telegram_reminders(config: dict, calendar_service, send_message, 
                 "telegram",
                 start_date,
             )
+            if schedule_followup is not None:
+                schedule_followup(calendar_id, event, consultant_name)
             sent += 1
             logger.info('Telegram reminder sent')
 

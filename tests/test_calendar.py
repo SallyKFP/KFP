@@ -348,6 +348,7 @@ def test_mark_event_attendance_confirmed_updates_summary_and_preserves_propertie
         eventId="appointment-1",
         body={
             "summary": "Initial evaluation - Jane Example (Alex Example) (CONFIRMED)",
+            "description": "Patient: Jane Example\nAttendance: Confirmed",
             "extendedProperties": {
                 "private": {
                     "whatsapp_reminder_sent_for": "2027-03-16",
@@ -382,6 +383,7 @@ def test_create_event(monkeypatch):
     event_body = call_args[1]["body"]
     assert event_body["summary"] == "Dental Cleaning - Jane Child (Alex Parent)"
     assert "Price: SGD 150" in event_body["description"]
+    assert "Attendance: Unconfirmed" in event_body["description"]
     assert "WhatsApp: 5491112345678" in event_body["description"]
     assert "Booking contact phone: +6281234567890" in event_body["description"]
     assert "Patient age group: Child (0-12)" in event_body["description"]
@@ -392,6 +394,77 @@ def test_create_event(monkeypatch):
     assert "DOB" not in event_body["description"]
     assert "location" not in event_body
     assert "T11:00:00" in event_body["end"]["dateTime"]
+
+
+def test_sync_attendance_preserves_existing_confirmation_and_skips_non_patient_events():
+    from modules.booking.calendar import sync_appointment_attendance
+
+    client, service = make_client()
+    start = (datetime.now(pytz.UTC) + timedelta(days=2)).isoformat()
+    service.events().list().execute.return_value = {"items": [
+        {"id": "manual", "summary": "Consultation - Jane", "description": "Patient: Jane\nAttendance: Confirmed",
+         "start": {"dateTime": start}},
+        {"id": "legacy", "summary": "Consultation - Alex (CONFIRMED)", "description": "Patient: Alex",
+         "start": {"dateTime": start}},
+        {"id": "new", "summary": "Consultation - Sam", "description": "Patient: Sam",
+         "start": {"dateTime": start}},
+        {"id": "other", "summary": "Staff meeting", "description": "Planning",
+         "start": {"dateTime": start}},
+    ]}
+
+    sync_appointment_attendance(service, "test@calendar", client._tz)
+
+    calls = service.events().patch.call_args_list
+    assert len(calls) == 3
+    assert calls[0].kwargs["body"]["summary"] == "Consultation - Jane (CONFIRMED)"
+    assert calls[1].kwargs["body"]["description"].endswith("Attendance: Confirmed")
+    assert calls[2].kwargs["body"]["description"].endswith("Attendance: Unconfirmed")
+
+
+def test_explicit_unconfirmed_overrides_old_confirmation():
+    from modules.booking.calendar import event_attendance_confirmed
+
+    event = {
+        "summary": "Consultation - Jane (CONFIRMED)",
+        "description": "Patient: Jane\nAttendance: Unconfirmed",
+        "start": {"dateTime": "2027-03-16T10:00:00+08:00"},
+        "extendedProperties": {"private": {"attendance_confirmed_for": "2027-03-16"}},
+    }
+
+    assert not event_attendance_confirmed(event, pytz.timezone("Asia/Singapore"))
+
+
+def test_invalid_or_conflicting_attendance_is_not_treated_as_unconfirmed():
+    from modules.booking.calendar import event_attendance_confirmed
+
+    for description in ("Attendance: Maybe", "Attendance: Confirmed\nAttendance: Unconfirmed"):
+        with pytest.raises(ValueError, match="Invalid attendance status"):
+            event_attendance_confirmed({"description": description}, pytz.UTC)
+
+
+def test_sync_paginates_and_removes_confirmed_title_when_status_is_unconfirmed():
+    from modules.booking.calendar import sync_appointment_attendance
+
+    client, service = make_client()
+    start = (datetime.now(pytz.UTC) + timedelta(days=2)).isoformat()
+    service.events().patch().headers = {}
+    service.events().list().execute.side_effect = [
+        {"items": [], "nextPageToken": "next"},
+        {"items": [{
+            "id": "appointment", "etag": '"version-1"',
+            "summary": "Consultation - Jane (CONFIRMED)",
+            "description": "Patient: Jane\nAttendance: Unconfirmed",
+            "start": {"dateTime": start},
+        }]},
+    ]
+
+    sync_appointment_attendance(service, "test@calendar", client._tz)
+
+    assert service.events().list.call_args.kwargs["pageToken"] == "next"
+    assert service.events().patch.call_args.kwargs["body"] == {
+        "summary": "Consultation - Jane",
+    }
+    assert service.events().patch().headers["If-Match"] == '"version-1"'
 
 
 def test_find_events_by_phone_looks_six_months_ahead_and_reads_every_page():

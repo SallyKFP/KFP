@@ -23,7 +23,7 @@ booking:
   business_hours:
     start: "08:00"
     end: "18:00"
-  cancellation_policy: "Weekday cancellations within 36 hours of the appointment incur a charge equal to 100% of the physiotherapy fee. Weekday rescheduling is allowed only when requested more than 36 hours before the appointment. Within or exactly 36 hours, rescheduling is allowed only with a valid medical certificate (MC). Without a valid MC, the appointment must be cancelled and rebooked from scratch; the 100% cancellation charge applies."
+  cancellation_policy: "Weekday cancellations requested within 36 hours of the appointment incur a charge equal to 100% of the physiotherapy fee. Weekday rescheduling is allowed only when requested more than 36 hours before the appointment. Within or exactly 36 hours, rescheduling is allowed only with a valid medical certificate (MC). Without a valid MC, the appointment must be cancelled and rebooked from scratch; the 100% cancellation charge applies. An automatic cancellation because attendance was not confirmed by the 36-hour reminder deadline does not incur a cancellation fee."
   services:
     - name: "Initial evaluation"
       duration_minutes: 60
@@ -43,6 +43,12 @@ reminders:
   whatsapp_template:
     name: "physio_appointment_reminder"
     language_code: "en"
+  whatsapp_followup_template:
+    name: "physio_appointment_followup_reminder"
+    language_code: "en"
+  whatsapp_cancellation_template:
+    name: "physio_appointment_unconfirmed_cancellation"
+    language_code: "en"
   message_template: |
     Good day,
 
@@ -50,6 +56,6 @@ reminders:
 
     {date}, {time}
 
-    Rescheduling is allowed only if requested more than 36 hours before the appointment. Within or exactly 36 hours, rescheduling is allowed only with a valid medical certificate (MC). Without a valid MC, you will need to cancel and make a new booking from scratch, providing all booking details again; the 100% cancellation charge applies.
+    Rescheduling is allowed only if requested more than 36 hours before the appointment. Within or exactly 36 hours, rescheduling is allowed only with a valid medical certificate (MC). Without a valid MC, you will need to cancel and make a new booking from scratch, providing all booking details again; the 100% cancellation charge applies. This charge does not apply to an automatic cancellation when attendance is not confirmed by the 36-hour reminder deadline.
 
     To confirm attendance, reply YES only, without punctuation or other words. Other replies will not confirm attendance.

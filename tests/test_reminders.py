@@ -1,5 +1,5 @@
 import pytest
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 from unittest.mock import AsyncMock, MagicMock
 import pytz
 from config.loader import load_config
@@ -7,7 +7,9 @@ from reminders.scheduler import (
     extract_patient_name,
     extract_telegram_chat_id_from_description,
     extract_phone_from_description,
+    format_cancellation_deadline,
     format_reminder_message,
+    reminder_confirmation_deadline_passed,
     send_reminders,
     send_telegram_reminders,
 )
@@ -21,6 +23,12 @@ def make_mock_event(summary, description, start_datetime, location="456 Oak Aven
         "location": location,
         "start": {"dateTime": start_datetime},
     }
+
+
+def appointment_two_days_ahead(timezone_name):
+    timezone = pytz.timezone(timezone_name)
+    date = datetime.now(timezone).date() + timedelta(days=2)
+    return timezone.localize(datetime.combine(date, time(17))).isoformat()
 
 
 def test_configured_reminder_includes_rescheduling_policy():
@@ -41,9 +49,10 @@ async def test_failed_whatsapp_send_does_not_mark_reminder_sent():
             "whatsapp_template": {"name": "appointment_reminder", "language_code": "en"},
         },
     }
+    start = appointment_two_days_ahead("Asia/Singapore")
     service = MagicMock()
     service.events().list().execute.return_value = {"items": [
-        make_mock_event("Consultation - Jane", "Phone: 6591234567", "2026-11-11T10:00:00+08:00")
+        make_mock_event("Consultation - Jane", "Phone: 6591234567", start)
     ]}
     wa = MagicMock()
     wa.send_template = AsyncMock(side_effect=RuntimeError("send failed"))
@@ -112,6 +121,196 @@ def test_format_reminder_message():
     )
 
 
+def test_second_reminder_message_keeps_yes_instruction_and_adds_cutoff():
+    template = "Reminder for {patient} on {date} at {time}."
+    event = make_mock_event(
+        "Consultation - Jane",
+        "Patient: Jane",
+        "2026-11-10T09:00:00+08:00",
+    )
+    deadline = pytz.timezone("Asia/Singapore").localize(
+        datetime(2026, 11, 8, 21, 0)
+    )
+
+    message = format_reminder_message(
+        template,
+        event,
+        additional_message=(
+            f"If we don't receive your YES by {format_cancellation_deadline(deadline)}, "
+            "this appointment will be treated as cancelled. No cancellation fee will be charged."
+        ),
+    )
+
+    assert "reply YES only" in message
+    assert "Sunday, 08 November 2026 at 21:00" in message
+    assert "treated as cancelled" in message
+
+
+def test_confirmation_deadline_uses_exact_36_hour_cutoff():
+    start = pytz.timezone("Asia/Singapore").localize(
+        datetime(2026, 11, 10, 9, 0)
+    )
+    event = {
+        "start_datetime": start.isoformat(),
+        "reminder_sent_for": start.date().isoformat(),
+        "reminder_sent_at": (start - timedelta(days=2)).isoformat(),
+    }
+
+    assert not reminder_confirmation_deadline_passed(
+        event,
+        "Asia/Singapore",
+        now=start - timedelta(hours=36, seconds=1),
+    )
+    assert reminder_confirmation_deadline_passed(
+        event,
+        "Asia/Singapore",
+        now=start - timedelta(hours=36),
+    )
+
+
+def test_initial_reminder_is_skipped_when_second_would_miss_cutoff():
+    import reminders.scheduler as scheduler
+
+    soon = datetime.now(pytz.UTC) + timedelta(hours=38)
+    event = make_mock_event(
+        "Consultation - Jane",
+        "Patient: Jane",
+        soon.isoformat(),
+    )
+    later = make_mock_event(
+        "Consultation - Jane",
+        "Patient: Jane",
+        (datetime.now(pytz.UTC) + timedelta(hours=40)).isoformat(),
+    )
+
+    assert not scheduler._initial_reminder_is_timely(event, "UTC")
+    assert scheduler._initial_reminder_is_timely(later, "UTC")
+
+
+@pytest.mark.asyncio
+async def test_reminder_lifecycle_sends_followup_and_auto_cancels_unconfirmed_event(
+    monkeypatch,
+):
+    import copy
+    import reminders.scheduler as scheduler
+
+    now = datetime(2026, 11, 8, 0, 0, tzinfo=pytz.UTC)
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz) if tz else now.replace(tzinfo=None)
+
+    monkeypatch.setattr(scheduler, "datetime", FrozenDateTime)
+    monkeypatch.setattr(scheduler.asyncio, "sleep", AsyncMock(return_value=None))
+    appointment_start = now + timedelta(hours=40)
+    appointment_date = appointment_start.astimezone(
+        pytz.timezone("Asia/Singapore")
+    ).date().isoformat()
+    event = make_mock_event(
+        "Consultation - Jane",
+        "Phone: 6591234567\nPatient: Jane",
+        appointment_start.isoformat(),
+    )
+    event["extendedProperties"] = {
+        "private": {
+            "whatsapp_reminder_sent_for": appointment_date,
+            "whatsapp_reminder_sent_at": (now - timedelta(hours=3)).isoformat(),
+            "whatsapp_reminder_start_at": appointment_start.isoformat(),
+        }
+    }
+    service = MagicMock()
+    service.events().get().execute.side_effect = [
+        copy.deepcopy(event),
+        copy.deepcopy(event),
+        copy.deepcopy(event),
+    ]
+    send_second = AsyncMock()
+    send_cancellation = AsyncMock()
+
+    await scheduler._run_reminder_lifecycle(
+        {"client": {"timezone": "Asia/Singapore"}},
+        service,
+        "test@calendar",
+        event,
+        "whatsapp",
+        "Consultant Sarah",
+        send_second,
+        send_cancellation,
+        None,
+    )
+
+    send_second.assert_awaited_once()
+    send_cancellation.assert_awaited_once()
+    service.events().delete.assert_called_once_with(
+        calendarId="test@calendar",
+        eventId="event-1",
+    )
+
+
+@pytest.mark.asyncio
+async def test_manual_confirmation_prevents_followup_and_cancellation(monkeypatch):
+    import reminders.scheduler as scheduler
+
+    now = datetime.now(pytz.UTC)
+    start = now + timedelta(hours=40)
+    event = make_mock_event(
+        "Consultation - Jane", "Patient: Jane\nPhone: 6591234567", start.isoformat()
+    )
+    event["extendedProperties"] = {"private": {
+        "whatsapp_reminder_sent_for": start.date().isoformat(),
+        "whatsapp_reminder_sent_at": (now - timedelta(hours=3)).isoformat(),
+        "whatsapp_reminder_start_at": start.isoformat(),
+    }}
+    confirmed = {**event, "description": event["description"] + "\nAttendance: Confirmed"}
+    service = MagicMock()
+    service.events().get().execute.return_value = confirmed
+    monkeypatch.setattr(scheduler.asyncio, "sleep", AsyncMock())
+    second, cancellation = AsyncMock(), AsyncMock()
+
+    await scheduler._run_reminder_lifecycle(
+        {"client": {"timezone": "UTC"}}, service, "test@calendar", event,
+        "whatsapp", "", second, cancellation, None,
+    )
+
+    second.assert_not_awaited()
+    cancellation.assert_not_awaited()
+    service.events().delete.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_manual_confirmation_during_cancellation_prevents_delete():
+    from googleapiclient.errors import HttpError
+    from httplib2 import Response
+    import reminders.scheduler as scheduler
+
+    start = datetime.now(pytz.UTC) + timedelta(hours=30)
+    event = make_mock_event(
+        "Consultation - Jane", "Patient: Jane\nPhone: 6591234567", start.isoformat()
+    )
+    event["etag"] = '"old"'
+    event["extendedProperties"] = {"private": {
+        "whatsapp_reminder_sent_for": start.date().isoformat(),
+        "whatsapp_reminder_start_at": start.isoformat(),
+    }}
+    confirmed = {**event, "description": event["description"] + "\nAttendance: Confirmed"}
+    service = MagicMock()
+    service.events().get().execute.side_effect = [event, confirmed]
+    request = service.events().delete()
+    request.headers = {}
+    request.execute.side_effect = HttpError(Response({"status": 412}), b"")
+    cancellation = AsyncMock()
+
+    await scheduler._run_reminder_lifecycle(
+        {"client": {"timezone": "UTC"}}, service, "test@calendar", event,
+        "whatsapp", "", AsyncMock(), cancellation, None,
+    )
+
+    assert request.headers["If-Match"] == '"old"'
+    assert request.execute.call_count == 1
+    cancellation.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_send_reminders_sends_message_for_each_event():
     config = {
@@ -124,12 +323,13 @@ async def test_send_reminders_sends_message_for_each_event():
     }
 
     mock_service = MagicMock()
+    start_raw = appointment_two_days_ahead("America/Argentina/Buenos_Aires")
     mock_service.events().list().execute.return_value = {
         "items": [
             make_mock_event(
                 "Dental Cleaning - Jane",
                 "Phone: 5491112345678\nPatient: Jane",
-                "2026-03-19T10:00:00-03:00",
+                start_raw,
             )
         ]
     }
@@ -147,10 +347,15 @@ async def test_send_reminders_sends_message_for_each_event():
     call_args = mock_wa.send_template.call_args.args
     call_phone = call_args[0]
     assert call_phone == "5491112345678"
+    start = datetime.fromisoformat(start_raw)
     assert call_args[1:] == (
         "appointment_reminder",
         "en",
-        ["Jane", "", "Thursday, 19 March 2026, 10:00"],
+        [
+            "Jane",
+            "",
+            f"{start.strftime('%A, %d %B %Y')}, {start.strftime('%H:%M')}",
+        ],
     )
     mock_service.events().patch.assert_called_once()
 
@@ -248,9 +453,10 @@ async def test_failed_telegram_send_does_not_mark_reminder_sent():
         "booking": {"calendar_id": "test@calendar"},
         "reminders": {"message_template": "Reminder for {patient}"},
     }
+    start = appointment_two_days_ahead("Asia/Singapore")
     service = MagicMock()
     service.events().list().execute.return_value = {"items": [
-        make_mock_event("Consultation - Jane", "Telegram Chat ID: 12345", "2026-11-11T10:00:00+08:00")
+        make_mock_event("Consultation - Jane", "Telegram Chat ID: 12345", start)
     ]}
     send = AsyncMock(side_effect=RuntimeError("telegram failed"))
     with pytest.raises(RuntimeError, match="telegram failed"):
@@ -265,18 +471,24 @@ async def test_channel_markers_are_independent():
         "booking": {"calendar_id": "test@calendar"},
         "reminders": {"message_template": "Reminder for {patient}"},
     }
+    start = appointment_two_days_ahead("Asia/Singapore")
     event = make_mock_event(
         "Consultation - Jane", "Telegram Chat ID: 12345\nPhone: 6591234567",
-        "2026-11-11T10:00:00+08:00",
+        start,
     )
-    event["extendedProperties"] = {"private": {"whatsapp_reminder_sent_for": "2026-11-11"}}
+    event["extendedProperties"] = {
+        "private": {
+            "whatsapp_reminder_sent_for": datetime.fromisoformat(start).date().isoformat()
+        }
+    }
+    appointment_date = datetime.fromisoformat(start).date().isoformat()
     service = MagicMock()
     service.events().list().execute.return_value = {"items": [event]}
     send = AsyncMock()
     assert await send_telegram_reminders(config, service, send) == 1
     patch = service.events().patch.call_args.kwargs["body"]["extendedProperties"]["private"]
-    assert patch["whatsapp_reminder_sent_for"] == "2026-11-11"
-    assert patch["telegram_reminder_sent_for"] == "2026-11-11"
+    assert patch["whatsapp_reminder_sent_for"] == appointment_date
+    assert patch["telegram_reminder_sent_for"] == appointment_date
 
 
 @pytest.mark.asyncio
@@ -356,12 +568,13 @@ def _switch_off_setup():
         },
     }
     service = MagicMock()
+    start = appointment_two_days_ahead("America/Argentina/Buenos_Aires")
     service.events().list().execute.return_value = {
         "items": [
             make_mock_event(
                 "Dental Cleaning - Jane",
                 "Phone: 5491112345678\nPatient: Jane",
-                "2026-03-19T10:00:00-03:00",
+                start,
             )
         ]
     }

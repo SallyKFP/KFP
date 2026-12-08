@@ -18,6 +18,83 @@ logger = logging.getLogger(__name__)
 
 SCOPES = ["https://www.googleapis.com/auth/calendar"]
 APPOINTMENT_DURATION_MINUTES = 60
+_ATTENDANCE_LINE = re.compile(r"^[ \t]*Attendance[ \t]*:[ \t]*([^\r\n]*)[ \t]*$", re.IGNORECASE | re.MULTILINE)
+
+
+def event_attendance_confirmed(event: dict, timezone) -> bool:
+    matches = _ATTENDANCE_LINE.findall(event.get("description", ""))
+    if matches:
+        statuses = {value.strip().casefold() for value in matches}
+        if len(statuses) != 1 or not statuses <= {"confirmed", "unconfirmed"}:
+            raise ValueError(f"Invalid attendance status on event {event.get('id', '')}")
+        return "confirmed" in statuses
+    start = event.get("start", {}).get("dateTime", "")
+    recorded = event.get("extendedProperties", {}).get("private", {}).get("attendance_confirmed_for")
+    if recorded:
+        return bool(start and recorded == datetime.fromisoformat(start).astimezone(timezone).date().isoformat())
+    return "(CONFIRMED)" in event.get("summary", "")
+
+
+def _set_attendance_description(description: str, confirmed: bool) -> str:
+    line = f"Attendance: {'Confirmed' if confirmed else 'Unconfirmed'}"
+    if _ATTENDANCE_LINE.search(description):
+        return _ATTENDANCE_LINE.sub(line, description)
+    return f"{description.rstrip()}\n{line}" if description.strip() else line
+
+
+def _patch_event(service, calendar_id: str, event: dict, body: dict) -> None:
+    request = service.events().patch(calendarId=calendar_id, eventId=event["id"], body=body)
+    if event.get("etag"):
+        request.headers["If-Match"] = event["etag"]
+    request.execute()
+
+
+def sync_appointment_attendance(service, calendar_id: str, timezone) -> None:
+    page_token = None
+    while True:
+        response = service.events().list(
+            calendarId=calendar_id,
+            timeMin=datetime.now(pytz.UTC).isoformat(),
+            singleEvents=True,
+            orderBy="startTime",
+            maxResults=250,
+            pageToken=page_token,
+        ).execute()
+        for event in response.get("items", []):
+            if event.get("status") == "cancelled" or not event.get("start", {}).get("dateTime"):
+                continue
+            description = event.get("description", "")
+            private = event.get("extendedProperties", {}).get("private", {})
+            if not (
+                re.search(r"^[ \t]*Patient[ \t]*:[ \t]*\S", description, re.IGNORECASE | re.MULTILINE)
+                or _ATTENDANCE_LINE.search(description)
+                or private.get("whatsapp_reminder_sent_for")
+                or private.get("telegram_reminder_sent_for")
+                or (
+                    re.search(r"^[ \t]*Service[ \t]*:[ \t]*\S", description, re.IGNORECASE | re.MULTILINE)
+                    and re.search(r"^[ \t]*(?:WhatsApp|Phone|Telegram Chat ID)[ \t]*:", description, re.IGNORECASE | re.MULTILINE)
+                )
+            ):
+                continue
+            try:
+                confirmed = event_attendance_confirmed(event, timezone)
+                updated_description = _set_attendance_description(description, confirmed)
+                summary = event.get("summary", "")
+                updated_summary = re.sub(r"\s*\(CONFIRMED\)", "", summary).rstrip()
+                if confirmed:
+                    updated_summary += " (CONFIRMED)"
+                body = {}
+                if description != updated_description:
+                    body["description"] = updated_description
+                if summary != updated_summary:
+                    body["summary"] = updated_summary
+                if body:
+                    _patch_event(service, calendar_id, event, body)
+            except Exception:
+                logger.exception("Could not sync attendance for calendar event %s", event.get("id"))
+        page_token = response.get("nextPageToken")
+        if not page_token:
+            return
 
 
 @dataclass
@@ -248,14 +325,16 @@ class CalendarClient:
             private_properties["attendance_confirmed_for"] = (
                 datetime.fromisoformat(start_raw).astimezone(self._tz).date().isoformat()
             )
-        self._service.events().patch(
-            calendarId=self._calendar_id,
-            eventId=event_id,
-            body={
+        _patch_event(
+            self._service,
+            self._calendar_id,
+            event,
+            {
                 "summary": summary,
+                "description": _set_attendance_description(event.get("description", ""), True),
                 "extendedProperties": {"private": private_properties},
             },
-        ).execute()
+        )
 
     def create_event(
         self, service_name: str, user_name: str, user_phone: str,
@@ -273,7 +352,8 @@ class CalendarClient:
 
         description = (
             f"Service: {service_name}\n"
-            f"Price: SGD {price:,}"
+            f"Price: SGD {price:,}\n"
+            "Attendance: Unconfirmed"
         )
         if user_phone:
             description += f"\nWhatsApp: {user_phone}"
@@ -406,9 +486,13 @@ class CalendarClient:
                     "reminder_sent_for": event.get("extendedProperties", {}).get(
                         "private", {}
                     ).get("whatsapp_reminder_sent_for"),
-                    "attendance_confirmed_for": event.get(
-                        "extendedProperties", {}
-                    ).get("private", {}).get("attendance_confirmed_for"),
+                    "reminder_sent_at": event.get("extendedProperties", {}).get(
+                        "private", {}
+                    ).get("whatsapp_reminder_sent_at"),
+                    "attendance_confirmed_for": (
+                        datetime.fromisoformat(start).astimezone(self._tz).date().isoformat()
+                        if start and event_attendance_confirmed(event, self._tz) else None
+                    ),
                 })
         return matching
 
@@ -453,9 +537,13 @@ class CalendarClient:
                 "reminder_sent_for": event.get("extendedProperties", {}).get(
                     "private", {}
                 ).get("telegram_reminder_sent_for"),
-                "attendance_confirmed_for": event.get(
-                    "extendedProperties", {}
-                ).get("private", {}).get("attendance_confirmed_for"),
+                "reminder_sent_at": event.get("extendedProperties", {}).get(
+                    "private", {}
+                ).get("telegram_reminder_sent_at"),
+                "attendance_confirmed_for": (
+                    datetime.fromisoformat(start).astimezone(self._tz).date().isoformat()
+                    if start and event_attendance_confirmed(event, self._tz) else None
+                ),
             })
         return matching
 

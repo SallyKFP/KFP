@@ -85,7 +85,14 @@ from modules.booking.consultants import (
 )
 from modules.payments.mercadopago import MPClient, validate_mp_signature
 from reminders.scheduler import (
+    cancel_reminder_lifecycles,
+    extract_phone_from_description,
+    format_reminder_template_parameters,
+    restore_reminder_lifecycles,
+    reminder_confirmation_deadline_passed,
+    run_attendance_sync,
     run_daily_reminders,
+    schedule_reminder_lifecycle,
     seconds_until_next_reminder as _seconds_until_next_reminder,
     send_reminders,
 )
@@ -172,6 +179,86 @@ def _returning_patient_lookup_needed(user_text: str, history: list[dict]) -> boo
             or is_returning_patient_hint(message.get("content", ""))
         )
         for message in history
+    )
+
+
+async def _send_whatsapp_lifecycle_template(
+    template_key: str,
+    event: dict,
+    consultant_name: str,
+    deadline: datetime,
+) -> None:
+    phone = extract_phone_from_description(event.get("description", ""))
+    if not phone:
+        raise ValueError(f"Unable to send reminder for event {event.get('id')}: no phone number")
+    template = CONFIG["reminders"][template_key]
+    await WA.send_template(
+        phone,
+        template["name"],
+        template["language_code"],
+        format_reminder_template_parameters(event, consultant_name, deadline),
+    )
+
+
+def _schedule_whatsapp_reminder_lifecycle(
+    calendar_service,
+    calendar_id: str,
+    event: dict,
+    consultant_name: str,
+) -> None:
+    async def send_second(current_event: dict, current_consultant: str, deadline: datetime):
+        await _send_whatsapp_lifecycle_template(
+            "whatsapp_followup_template",
+            current_event,
+            current_consultant,
+            deadline,
+        )
+
+    async def send_cancellation(current_event: dict, current_consultant: str, deadline: datetime):
+        await _send_whatsapp_lifecycle_template(
+            "whatsapp_cancellation_template",
+            current_event,
+            current_consultant,
+            deadline,
+        )
+
+    schedule_reminder_lifecycle(
+        CONFIG,
+        calendar_service,
+        calendar_id,
+        event,
+        "whatsapp",
+        consultant_name,
+        send_second,
+        send_cancellation,
+        should_send=_reminder_allowed,
+    )
+
+
+async def _restore_whatsapp_reminder_lifecycles(calendar_service) -> None:
+    async def send_second(event: dict, consultant_name: str, deadline: datetime):
+        await _send_whatsapp_lifecycle_template(
+            "whatsapp_followup_template",
+            event,
+            consultant_name,
+            deadline,
+        )
+
+    async def send_cancellation(event: dict, consultant_name: str, deadline: datetime):
+        await _send_whatsapp_lifecycle_template(
+            "whatsapp_cancellation_template",
+            event,
+            consultant_name,
+            deadline,
+        )
+
+    await restore_reminder_lifecycles(
+        CONFIG,
+        calendar_service,
+        "whatsapp",
+        send_second,
+        send_cancellation,
+        should_send=_reminder_allowed,
     )
 
 
@@ -610,6 +697,7 @@ def _find_location(location_name: str) -> dict | None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     reminder_task = None
+    attendance_task = None
     global _dashboard_store
     _dashboard_store = None
     await asyncio.to_thread(warm_privacy, CONFIG, KNOWLEDGE)
@@ -619,18 +707,49 @@ async def lifespan(app: FastAPI):
         _dashboard_store = DashboardStore(database_url)
         await asyncio.to_thread(_dashboard_store.initialize)
     if CONFIG.get("modules", {}).get("reminders"):
+        try:
+            calendars = _get_calendar_clients()
+            if calendars:
+                await _restore_whatsapp_reminder_lifecycles(calendars[0]._service)
+        except Exception:
+            logger.exception("Could not restore pending WhatsApp reminder lifecycles")
         reminder_task = asyncio.create_task(_run_daily_reminders())
         timezone = CONFIG.get("client", {}).get("timezone", "Asia/Singapore")
         logger.info('WhatsApp daily reminders scheduled')
+    if CONFIG.get("modules", {}).get("booking"):
+        async def sync_attendance():
+            while True:
+                try:
+                    calendars = _get_calendar_clients()
+                    if not calendars:
+                        raise RuntimeError("No booking calendar is configured")
+
+                    async def restore():
+                        if CONFIG.get("modules", {}).get("reminders"):
+                            await _restore_whatsapp_reminder_lifecycles(calendars[0]._service)
+
+                    await run_attendance_sync(CONFIG, calendars[0]._service, restore)
+                except Exception:
+                    logger.exception("Could not start attendance synchronization")
+                    await asyncio.sleep(60)
+
+        attendance_task = asyncio.create_task(sync_attendance())
     try:
         yield
     finally:
+        if attendance_task:
+            attendance_task.cancel()
+            try:
+                await attendance_task
+            except asyncio.CancelledError:
+                pass
         if reminder_task:
             reminder_task.cancel()
             try:
                 await reminder_task
             except asyncio.CancelledError:
                 pass
+        await cancel_reminder_lifecycles("whatsapp")
         _dashboard_store = None
 
 
@@ -736,7 +855,21 @@ async def _send_scheduled_reminders() -> dict:
         return {"sent": 0}
     calendar_service = calendars[0]._service
 
-    sent = await send_reminders(CONFIG, calendar_service, WA, should_send=_reminder_allowed)
+    def schedule_followup(calendar_id: str, event: dict, consultant_name: str) -> None:
+        _schedule_whatsapp_reminder_lifecycle(
+            calendar_service,
+            calendar_id,
+            event,
+            consultant_name,
+        )
+
+    sent = await send_reminders(
+        CONFIG,
+        calendar_service,
+        WA,
+        should_send=_reminder_allowed,
+        schedule_followup=schedule_followup,
+    )
     result = {"sent": sent}
     logger.info('WhatsApp reminder run complete')
     return result
@@ -1852,6 +1985,21 @@ async def _handle_whatsapp_attendance_confirmation(phone: str, user_text: str) -
         )
         await WA.send_text(phone, response)
         return is_exact_reply(user_text, "YES")
+    if is_exact_reply(user_text, "YES") and any(
+        reminder_confirmation_deadline_passed(
+            event,
+            CONFIG.get("client", {}).get("timezone", "UTC"),
+        )
+        for event in pending_events
+    ):
+        response = (
+            "The 36-hour confirmation deadline has passed, so I can't confirm this "
+            "appointment. It is being treated as cancelled without a fee. Please contact "
+            "the clinic if you need assistance."
+        )
+        HISTORY.add(phone, "assistant", response)
+        await WA.send_text(phone, response)
+        return True
     if not is_exact_reply(user_text, "YES"):
         if pending_events:
             HISTORY.add(phone, "assistant", REMINDER_NOT_CONFIRMED)

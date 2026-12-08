@@ -416,6 +416,7 @@ def test_reminder_endpoint_sends_only_whatsapp_reminders(mocker, monkeypatch):
         mock_calendar._service,
         mocker.ANY,
         should_send=mocker.ANY,
+        schedule_followup=mocker.ANY,
     )
 
 
@@ -1331,16 +1332,23 @@ async def test_yes_to_booking_information_question_does_not_confirm_reminder(moc
 
 @pytest.mark.asyncio
 async def test_whatsapp_yes_confirms_appointment_from_recent_reminder(mocker):
+    from datetime import datetime, timedelta, time
+    import pytz
+
     from core.main import _handle_whatsapp_attendance_confirmation
 
+    timezone = pytz.timezone("Asia/Singapore")
+    start = timezone.localize(
+        datetime.combine(datetime.now(timezone).date() + timedelta(days=2), time(9))
+    )
     event = {
         "id": "appointment-1",
         "calendar_id": "sarah@calendar",
         "patient_name": "Jane Example",
-        "date": "Tuesday November 10, 2026",
+        "date": start.strftime("%A %B %d, %Y"),
         "time": "09:00",
-        "start_datetime": "2026-11-10T09:00:00+08:00",
-        "reminder_sent_for": "2026-11-10",
+        "start_datetime": start.isoformat(),
+        "reminder_sent_for": start.date().isoformat(),
         "attendance_confirmed_for": None,
     }
     mocker.patch("core.main._find_upcoming_events_by_phone", return_value=[event])
@@ -1359,6 +1367,37 @@ async def test_whatsapp_yes_confirms_appointment_from_recent_reminder(mocker):
     assert "runs on time" in response
     assert "10 minutes early" in response
     assert "5 minutes early" in response
+
+
+@pytest.mark.asyncio
+async def test_whatsapp_yes_after_confirmation_deadline_does_not_confirm(mocker):
+    from datetime import datetime, timedelta
+    import pytz
+
+    from core.main import _handle_whatsapp_attendance_confirmation
+
+    start = datetime.now(pytz.UTC) + timedelta(hours=30)
+    event = {
+        "id": "appointment-1",
+        "calendar_id": "sarah@calendar",
+        "start_datetime": start.isoformat(),
+        "reminder_sent_for": start.astimezone(
+            pytz.timezone("Asia/Singapore")
+        ).date().isoformat(),
+        "reminder_sent_at": (datetime.now(pytz.UTC) - timedelta(hours=4)).isoformat(),
+        "attendance_confirmed_for": None,
+    }
+    mocker.patch("core.main._find_upcoming_events_by_phone", return_value=[event])
+    calendar = mocker.MagicMock()
+    mocker.patch("core.main._calendar_client_for_event", return_value=calendar)
+    mocker.patch("core.main.HISTORY.add")
+    send = mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
+
+    handled = await _handle_whatsapp_attendance_confirmation("6591234567", "YES")
+
+    assert handled
+    calendar.mark_event_attendance_confirmed.assert_not_called()
+    assert "36-hour confirmation deadline has passed" in send.call_args.args[1]
 
 
 @pytest.mark.asyncio
@@ -1906,16 +1945,22 @@ async def test_whatsapp_monthly_future_lookup_counts_and_lists_matching_visits(m
 
 @pytest.mark.asyncio
 async def test_whatsapp_yes_does_not_confirm_when_multiple_reminders_are_pending(mocker):
+    from datetime import datetime, timedelta
+    import pytz
+
     from core.main import _handle_whatsapp_attendance_confirmation
 
+    timezone = pytz.timezone("Asia/Singapore")
+    now = datetime.now(timezone)
+    starts = [now + timedelta(days=index + 2) for index in range(2)]
     events = [
         {
             "id": f"appointment-{index}",
-            "start_datetime": f"2026-11-{index + 10}T09:00:00+08:00",
-            "date": f"Tuesday November {index + 10}, 2026",
+            "start_datetime": starts[index].isoformat(),
+            "date": f"Upcoming appointment {index + 1}",
             "time": "09:00",
             "patient_name": "Jane Example",
-            "reminder_sent_for": f"2026-11-{index + 10}",
+            "reminder_sent_for": starts[index].date().isoformat(),
         }
         for index in range(2)
     ]

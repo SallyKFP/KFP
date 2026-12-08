@@ -34,7 +34,7 @@ Service businesses -- dentists, nutritionists, physiotherapists, salons -- lose 
 | **Full lifecycle** | Create, cancel, and modify appointments |
 | **Returning patients** | Suggests details from recent appointments matched by WhatsApp number; patients confirm before booking |
 | **Smart dates** | "tomorrow", "next Wednesday", "next week" resolved to real dates |
-| **Reminders** | Automated WhatsApp messages 24h before appointments |
+| **Reminders** | Initial reminder, 3-hour unconfirmed follow-up, and automatic no-fee cancellation at 36 hours |
 | **Payments** | Optional Mercado Pago integration with checkout links |
 | **Multi-client ready** | YAML config + knowledge base per business, no code changes |
 | **Resilient state** | Redis in production, in-memory fallback for development |
@@ -211,6 +211,12 @@ reminders:
   whatsapp_template:
     name: "physio_appointment_reminder"
     language_code: "en"
+  whatsapp_followup_template:
+    name: "physio_appointment_followup_reminder"
+    language_code: "en"
+  whatsapp_cancellation_template:
+    name: "physio_appointment_unconfirmed_cancellation"
+    language_code: "en"
 
 booking:
   business_hours:
@@ -236,6 +242,41 @@ The template's three body variables are populated in order with the patient name
 consultant name, and appointment date/time. Set `language_code` to the language
 code for that approved template (for example, `en` or `en_US`); it must match
 the template's configured language.
+
+The initial reminder is sent for appointments two local calendar days ahead. If
+attendance is still unconfirmed, a second reminder is sent three hours after the
+first and includes the appointment's exact 36-hour cancellation deadline. An
+appointment with a successfully sent initial reminder is automatically removed
+from Google Calendar at that deadline if still unconfirmed; this automatic
+cancellation does not incur a fee. The follow-up and cancellation messages use
+the approved templates configured in `reminders.whatsapp_followup_template` and
+`reminders.whatsapp_cancellation_template`. Both templates require four body
+variables, in order: patient name, consultant name, appointment date/time, and
+the 36-hour deadline. The follow-up template must include the same exact `YES`
+confirmation instruction and appointment details as the initial reminder, and
+state that the appointment will be treated as cancelled at the supplied
+deadline with no cancellation fee for this automatic cancellation. The
+cancellation template should state that the appointment was cancelled for lack
+of confirmation by the supplied deadline and that no cancellation fee was
+charged. Existing
+prepayment/refund rules (including Saturday appointments) remain unchanged.
+Register and approve
+these templates with WhatsApp before enabling the follow-up in production.
+If a first reminder cannot be sent early enough to leave three hours before the
+36-hour cutoff, it is skipped; appointments without a successfully sent first
+reminder are not auto-cancelled by this reminder workflow.
+
+New bot-created appointments start with `Attendance: Unconfirmed` in the
+Calendar description. A valid `YES` changes it to `Attendance: Confirmed` and
+adds `(CONFIRMED)` to the title. Staff can also edit the description to either
+status; while the bot is running, it checks identifiable upcoming patient
+appointments approximately every minute and updates the title to match. It
+preserves confirmations on existing appointments without an attendance line.
+The description takes precedence over older private confirmation metadata.
+Invalid or conflicting attendance lines are logged and require correction;
+they are not treated as unconfirmed for automatic cancellation. Calendar
+errors or downtime can delay synchronization. Appointments already confirmed
+before the initial reminder are skipped.
 
 ### knowledge/client.txt
 

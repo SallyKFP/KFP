@@ -66,7 +66,18 @@ from modules.booking.consultants import (
     consultant_slot_is_reserved,
     resolve_consultant,
 )
-from reminders.scheduler import run_daily_reminders, send_telegram_reminders
+from reminders.scheduler import (
+    cancel_reminder_lifecycles,
+    extract_telegram_chat_id_from_description,
+    format_cancellation_deadline,
+    format_reminder_message,
+    reminder_confirmation_deadline_passed,
+    restore_reminder_lifecycles,
+    run_attendance_sync,
+    run_daily_reminders,
+    schedule_reminder_lifecycle,
+    send_telegram_reminders,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -375,6 +386,20 @@ async def _handle_telegram_attendance_confirmation(
         )
         await _reply_to_message(client, token, chat_id, response)
         return response if is_exact_reply(user_text, "YES") else None
+    if is_exact_reply(user_text, "YES") and any(
+        reminder_confirmation_deadline_passed(
+            event,
+            config.get("client", {}).get("timezone", "UTC"),
+        )
+        for event in pending_events
+    ):
+        response = (
+            "The 36-hour confirmation deadline has passed, so I can't confirm this "
+            "appointment. It is being treated as cancelled without a fee. Please contact "
+            "the clinic if you need assistance."
+        )
+        await _reply_to_message(client, token, chat_id, response)
+        return response
     if not is_exact_reply(user_text, "YES"):
         if pending_events:
             await _reply_to_message(client, token, chat_id, REMINDER_NOT_CONFIRMED)
@@ -1767,23 +1792,138 @@ async def _handle_update(
 @asynccontextmanager
 async def _telegram_reminder_schedule(token: str, config: dict):
     reminder_task = None
+    attendance_task = None
     if config.get("modules", {}).get("reminders"):
         timezone = config.get("client", {}).get("timezone", "Asia/Singapore")
+        consultants = _configured_consultants(config)
+        if consultants:
+            calendar = await asyncio.to_thread(
+                _calendar_client,
+                config,
+                consultants[0]["name"],
+            )
+        else:
+            calendar = await asyncio.to_thread(_calendar_client, config)
+        calendar_service = calendar._service
+        template = config["reminders"]["message_template"]
+
+        async def send_lifecycle_message(chat_id: int, text: str) -> None:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(40.0)) as client:
+                await _reply_to_message(client, token, chat_id, text)
+
+        async def send_second(event: dict, consultant_name: str, deadline: datetime):
+            chat_id = extract_telegram_chat_id_from_description(
+                event.get("description", "")
+            )
+            if chat_id is None:
+                raise ValueError(f"Unable to send reminder for event {event.get('id')}: no chat ID")
+            text = format_reminder_message(
+                template,
+                event,
+                consultant_name,
+                additional_message=(
+                    f"If we don't receive your YES by "
+                    f"{format_cancellation_deadline(deadline)}, this appointment will be "
+                    "treated as cancelled. No cancellation fee will be charged."
+                ),
+            )
+            await send_lifecycle_message(chat_id, text)
+
+        async def send_cancellation(event: dict, consultant_name: str, deadline: datetime):
+            chat_id = extract_telegram_chat_id_from_description(
+                event.get("description", "")
+            )
+            if chat_id is None:
+                raise ValueError(f"Unable to notify event {event.get('id')}: no chat ID")
+            text = format_reminder_message(
+                template,
+                event,
+                consultant_name,
+                confirmation_required=False,
+                additional_message=(
+                    f"This appointment was cancelled because it was not confirmed by "
+                    f"{format_cancellation_deadline(deadline)}. No cancellation fee will "
+                    "be charged. Please contact the clinic if you need assistance."
+                ),
+            )
+            await send_lifecycle_message(chat_id, text)
+
+        def schedule_followup(
+            calendar_id: str,
+            event: dict,
+            consultant_name: str,
+        ) -> None:
+            schedule_reminder_lifecycle(
+                config,
+                calendar_service,
+                calendar_id,
+                event,
+                "telegram",
+                consultant_name,
+                send_second,
+                send_cancellation,
+                should_send=_reminder_allowed,
+            )
+
+        try:
+            await restore_reminder_lifecycles(
+                config,
+                calendar_service,
+                "telegram",
+                send_second,
+                send_cancellation,
+                should_send=_reminder_allowed,
+            )
+        except Exception:
+            logger.exception("Could not restore pending Telegram reminder lifecycles")
+
+        async def restore():
+            await restore_reminder_lifecycles(
+                config, calendar_service, "telegram", send_second, send_cancellation,
+                should_send=_reminder_allowed,
+            )
+
+        attendance_task = asyncio.create_task(run_attendance_sync(config, calendar_service, restore))
 
         async def send():
-            return await run_telegram_reminders(token, config)
+            return await send_telegram_reminders_with_token(
+                token,
+                config,
+                calendar_service,
+                schedule_followup=schedule_followup,
+            )
 
         reminder_task = asyncio.create_task(run_daily_reminders(timezone, "Telegram", send))
         logger.info('Telegram daily reminders scheduled')
+    elif config.get("modules", {}).get("booking"):
+        consultants = _configured_consultants(config)
+        if consultants:
+            calendar = await asyncio.to_thread(_calendar_client, config, consultants[0]["name"])
+        else:
+            calendar = await asyncio.to_thread(_calendar_client, config)
+
+        async def no_reminders():
+            return None
+
+        attendance_task = asyncio.create_task(
+            run_attendance_sync(config, calendar._service, no_reminders)
+        )
     try:
         yield
     finally:
+        if attendance_task:
+            attendance_task.cancel()
+            try:
+                await attendance_task
+            except asyncio.CancelledError:
+                pass
         if reminder_task:
             reminder_task.cancel()
             try:
                 await reminder_task
             except asyncio.CancelledError:
                 pass
+        await cancel_reminder_lifecycles("telegram")
 
 
 async def run_bot(token: str, allowed_user_ids: set[int]) -> None:
@@ -1854,6 +1994,7 @@ async def send_telegram_reminders_with_token(
     token: str,
     config: dict,
     calendar_service,
+    schedule_followup=None,
 ) -> int:
     if not config.get("modules", {}).get("reminders"):
         raise RuntimeError("Set modules.reminders to true before sending Telegram reminders.")
@@ -1867,7 +2008,11 @@ async def send_telegram_reminders_with_token(
             )
 
         return await send_telegram_reminders(
-            config, calendar_service, send_message, should_send=_reminder_allowed
+            config,
+            calendar_service,
+            send_message,
+            should_send=_reminder_allowed,
+            schedule_followup=schedule_followup,
         )
 
 

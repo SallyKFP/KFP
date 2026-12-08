@@ -1345,7 +1345,8 @@ def test_knowledge_includes_clinical_and_saturday_response_examples():
     assert "Saturday appointments are only for follow-up patients who have completed an initial evaluation" in knowledge
     assert "Rescheduling is allowed only when requested more than 36 hours before the appointment." in knowledge
     assert "the 100% cancellation charge applies" in knowledge
-    assert "cancellations within 36 hours of the appointment incur a charge" in knowledge
+    assert "patient-requested cancellations within 36 hours of the appointment incur a charge" in knowledge
+    assert "automatic no-confirmation cancellation" in knowledge
     assert "a valid medical certificate is required" in knowledge
     assert "Saturday appointments are prepaid at SGD 300 for a single intervention" in build_system_prompt(
         {"client": {"name": "Kids Focus Physiotherapy"}, "modules": {}},

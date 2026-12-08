@@ -41,7 +41,8 @@ def test_file_not_found_raises():
 def test_booking_cancellation_policy_contains_only_weekday_policy():
     policy = load_config()["booking"]["cancellation_policy"]
 
-    assert "Weekday cancellations within 36 hours" in policy
+    assert "Weekday cancellations requested within 36 hours" in policy
+    assert "automatic cancellation because attendance was not confirmed" in policy
     assert "Weekday rescheduling is allowed only" in policy
     assert "A patient residing in Singapore" not in policy
     assert "Saturday appointments" not in policy
