@@ -189,6 +189,7 @@ async def _send_whatsapp_lifecycle_template(
     event: dict,
     consultant_name: str,
     deadline: datetime,
+    include_deadline: bool = False,
 ) -> None:
     phone = extract_phone_from_description(event.get("description", ""))
     if not phone:
@@ -198,7 +199,11 @@ async def _send_whatsapp_lifecycle_template(
         phone,
         template["name"],
         template["language_code"],
-        format_reminder_template_parameters(event, consultant_name, deadline),
+        format_reminder_template_parameters(
+            event,
+            consultant_name,
+            deadline if include_deadline else None,
+        ),
     )
 
 
@@ -222,6 +227,7 @@ def _schedule_whatsapp_reminder_lifecycle(
             current_event,
             current_consultant,
             deadline,
+            include_deadline=True,
         )
 
     schedule_reminder_lifecycle(
@@ -252,6 +258,7 @@ async def _restore_whatsapp_reminder_lifecycles(calendar_service) -> None:
             event,
             consultant_name,
             deadline,
+            include_deadline=True,
         )
 
     await restore_reminder_lifecycles(

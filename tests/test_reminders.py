@@ -9,6 +9,7 @@ from reminders.scheduler import (
     extract_phone_from_description,
     format_cancellation_deadline,
     format_reminder_message,
+    format_reminder_template_parameters,
     reminder_confirmation_deadline_passed,
     send_reminders,
     send_telegram_reminders,
@@ -701,3 +702,13 @@ async def test_send_reminders_sends_when_switch_on():
 
     assert count == 1
     wa.send_template.assert_called_once()
+
+
+def test_template_parameter_counts_follow_template_variables():
+    event = {
+        "summary": "Physio - Patient: Jane Tan",
+        "start": {"dateTime": "2026-12-12T10:00:00+08:00"},
+    }
+    deadline = datetime(2026, 12, 11, 10, 0)
+    assert len(format_reminder_template_parameters(event, "Dr Lee")) == 3
+    assert len(format_reminder_template_parameters(event, "Dr Lee", deadline)) == 4
