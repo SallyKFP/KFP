@@ -25,6 +25,26 @@ def test_handover_reply_removes_separate_staff_promises():
     assert reply == f"The fee is SGD 300.\n\n{HANDOVER_PLACEHOLDER}"
 
 
+def test_handover_reply_deduplicates_an_existing_partial_notice():
+    reply = compose_handover_reply(
+        "Please share your feedback here.\n\n"
+        "Thanks for your message. I've flagged this for our team to review. "
+        "If there's anything else you'd like us to know, please feel free to send it here."
+    )
+    assert reply == f"Please share your feedback here.\n\n{HANDOVER_PLACEHOLDER}"
+
+
+def test_handover_reply_deduplicates_full_notices_without_losing_other_answers():
+    reply = compose_handover_reply(
+        f"The fee is SGD 300. {HANDOVER_PLACEHOLDER}\n\n"
+        f"The clinic is open on weekdays.\n\n{HANDOVER_PLACEHOLDER}"
+    )
+    assert reply == (
+        "The fee is SGD 300.\n\nThe clinic is open on weekdays."
+        f"\n\n{HANDOVER_PLACEHOLDER}"
+    )
+
+
 def test_handover_intent_is_split_from_visible_text():
     raw = 'We open at 8 am.\n{"intent": "handover", "reason": "clinical"}'
     intent, visible = extract_booking_intent(raw)
@@ -131,3 +151,38 @@ async def test_handover_pause_failure_does_not_claim_staff_follow_up(mocker):
     )
 
     assert send.call_args.args[1] == HANDOVER_PAUSE_FAILURE_REPLY
+
+
+@pytest.mark.asyncio
+async def test_whatsapp_handover_sends_only_one_existing_notice(mocker):
+    from core.main import _process_message
+
+    history = mocker.MagicMock()
+    history.get.return_value = []
+    mocker.patch("core.main.HISTORY", history)
+    mocker.patch("core.main.CONFIG", {"modules": {"booking": False}})
+    mocker.patch(
+        "core.main._handle_whatsapp_attendance_confirmation",
+        new_callable=mocker.AsyncMock,
+        return_value=False,
+    )
+    mocker.patch(
+        "core.main.get_ai_response",
+        return_value=(
+            "Please share your feedback here.\n\n"
+            "Thanks for your message. I've flagged this for our team to review. "
+            "If there's anything else you'd like us to know, please feel free to send it here.\n"
+            '{"intent": "handover", "reason": "admin"}'
+        ),
+    )
+    pause = mocker.patch(
+        "core.main._pause_for_handover", new_callable=mocker.AsyncMock, return_value=True
+    )
+    send = mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
+
+    await _process_message("6591234567", "I have feedback about the system")
+
+    pause.assert_awaited_once_with("whatsapp", "6591234567", "admin")
+    send.assert_awaited_once_with(
+        "6591234567", f"Please share your feedback here.\n\n{HANDOVER_PLACEHOLDER}"
+    )

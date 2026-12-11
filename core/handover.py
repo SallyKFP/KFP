@@ -6,10 +6,18 @@ import re
 
 logger = logging.getLogger(__name__)
 
-HANDOVER_PLACEHOLDER = (
+_HANDOVER_NOTICE = (
     "Thanks for your message. I've flagged this for our team to review. "
-    "If there's anything else you'd like us to know, please feel free to send it here. "
-    "Thank you for your patience."
+    "If there's anything else you'd like us to know, please feel free to send it here."
+)
+_HANDOVER_CLOSING = "Thank you for your patience."
+HANDOVER_PLACEHOLDER = f"{_HANDOVER_NOTICE} {_HANDOVER_CLOSING}"
+_EXISTING_HANDOVER_NOTICE = re.compile(
+    r"\s+".join(re.escape(word) for word in _HANDOVER_NOTICE.split())
+    + r"(?:\s+"
+    + r"\s+".join(re.escape(word) for word in _HANDOVER_CLOSING.split())
+    + r")?",
+    re.IGNORECASE,
 )
 UNSUPPORTED_FILE_HANDOVER_REASON = "Unsupported file received"
 HANDOVER_PAUSE_FAILURE_REPLY = (
@@ -60,6 +68,10 @@ def is_consultation_booking_request(text: str) -> bool:
 def compose_handover_reply(visible_text: str) -> str:
     """Answerable parts first, then the placeholder for the part Sally cannot answer."""
     visible_text = (visible_text or "").strip()
+    visible_text, removed = _EXISTING_HANDOVER_NOTICE.subn("", visible_text)
+    if removed:
+        visible_text = re.sub(r"[ \t]+\n", "\n", visible_text)
+        visible_text = re.sub(r"\n[ \t]*\n(?:[ \t]*\n)+", "\n\n", visible_text)
     visible_text = re.sub(
         r"(?i)(?:^|(?<=[.!?])\s+)[^.!?\n]*(?:administrative|admin) team"
         r"[^.!?\n]*(?:assist|help|review|check|handle|contact|follow up)"
