@@ -71,7 +71,7 @@ def test_payment_webhook_approved(mocker):
     confirmation = mock_send.call_args[0][1]
     assert "confirmed" in confirmation.lower()
     assert "Jane Child" in confirmation
-    assert "Cancellation policy:" in confirmation
+    assert "Cancellations/reschedulements policy:" in confirmation
     assert "maximum of two adults" in confirmation
     assert "10 minutes early" in confirmation
     assert "5 minutes early" in confirmation

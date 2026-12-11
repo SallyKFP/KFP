@@ -266,6 +266,12 @@ consent required by the applicable policy.
 
 After creating a booking, the confirmation includes the cancellation policy and
 the accompanying-adult and punctuality guidance from `knowledge/client.txt`.
+The 36-hour cancellation and rescheduling rules apply on weekdays and weekends.
+Within or exactly 36 hours, the policy waives the cancellation charge with a
+valid MC; without one, patient-requested cancellations incur the 100% charge.
+Saturday prepayments are non-refundable if cancelled, including automatic
+cancellations; Saturday rescheduling is subject to the same rules and handled by
+the administrative team. Sally does not verify MCs or collect cancellation fees.
 This confirms the booking, not attendance.
 
 WhatsApp reminders use the approved template named in `reminders.whatsapp_template`.

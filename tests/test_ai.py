@@ -1418,7 +1418,7 @@ def test_booking_confirmation_reports_missing_preparation_guidance(caplog):
         knowledge,
     )
 
-    assert "Cancellation policy text." in guidance
+    assert "Cancellations/reschedulements policy: Cancellation policy text." in guidance
     assert "Maximum two adults." in guidance
     assert "contact the clinic for accompanying-adult and arrival guidance" in guidance
     assert "Appointment preparation guidance is unavailable" in caplog.text
@@ -1448,9 +1448,9 @@ def test_knowledge_includes_clinical_and_saturday_response_examples():
     assert "An initial evaluation must be booked on a weekday" in knowledge
     assert "Saturday appointments are not available to first-time patients" in knowledge
     assert "Saturday appointments are only for follow-up patients who have completed an initial evaluation" in knowledge
-    assert "Rescheduling is allowed only when requested more than 36 hours before the appointment." in knowledge
-    assert "the 100% cancellation charge applies" in knowledge
-    assert "patient-requested cancellations within 36 hours of the appointment incur a charge" in knowledge
+    assert "cancellations/reschedulements are allowed more than 36 hours before the appointment." in knowledge
+    assert "a patient-requested cancellation incurs a charge equivalent to 100%" in knowledge
+    assert "a cancellation with a valid medical certificate (MC) does not incur a cancellation charge" in knowledge
     assert "automatic no-confirmation cancellation" in knowledge
     assert "a valid medical certificate is required" in knowledge
     assert "Saturday appointments are prepaid at SGD 300 for a single intervention" in build_system_prompt(
