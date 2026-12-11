@@ -1,7 +1,7 @@
 import pytest
 import json
 from unittest.mock import MagicMock
-from core.history import InMemoryHistory, RedisHistory, get_history
+from core.history import InMemoryHistory, MessageRevoked, RedisHistory, get_history
 from core import privacy
 
 MAX = 20
@@ -28,6 +28,123 @@ def test_in_memory_max_messages():
         h.add("phone1", "user", f"msg {i}")
     assert len(h.get("phone1")) == MAX
 
+
+@pytest.mark.parametrize("backend", ["memory", "redis"])
+def test_default_history_retains_latest_50_messages(backend, monkeypatch):
+    detector = MagicMock()
+    detector.public_values.return_value = set()
+    detector.spans.return_value = []
+    monkeypatch.setattr(privacy, "get_detector", lambda: detector)
+    if backend == "redis":
+        records = {}
+        redis = MagicMock()
+        redis.get.side_effect = lambda key: records.get(key)
+        redis.setex.side_effect = lambda key, ttl, value: records.update({key: value})
+        monkeypatch.setattr("redis.from_url", lambda *args, **kwargs: redis)
+        history = RedisHistory("redis://test")
+    else:
+        history = InMemoryHistory()
+
+    for i in range(51):
+        history.add("phone1", "user" if i % 2 == 0 else "assistant", f"message {i}")
+
+    messages = history.get("phone1")
+    assert len(messages) == 50
+    assert messages[0] == {"role": "assistant", "content": "message 1"}
+    assert messages[-1] == {"role": "user", "content": "message 50"}
+
+
+@pytest.mark.parametrize("backend", ["memory", "redis"])
+def test_revoking_message_removes_only_matching_history_and_blocks_late_delivery(backend, monkeypatch):
+    detector = MagicMock()
+    detector.public_values.return_value = set()
+    detector.spans.return_value = []
+    monkeypatch.setattr(privacy, "get_detector", lambda: detector)
+    if backend == "redis":
+        records = {}
+        redis = MagicMock()
+        redis.get.side_effect = lambda key: records.get(key)
+        redis.mget.side_effect = lambda keys: [records.get(key) for key in keys]
+        redis.setex.side_effect = lambda key, ttl, value: records.update({key: value})
+        redis.ttl.side_effect = lambda key: 100 if key in records else -2
+        monkeypatch.setattr("redis.from_url", lambda *args, **kwargs: redis)
+        history = RedisHistory("redis://test")
+    else:
+        history = InMemoryHistory()
+
+    history.add("phone1", "user", "first", message_id="first-id")
+    history.add("phone1", "assistant", "reply")
+    history.add("phone1", "user", "second", message_id="second-id")
+    history.add("phone2", "user", "other chat", message_id="first-id")
+    history.revoke("phone1", "first-id")
+    history.revoke("phone1", "first-id")
+    assert history.get("phone1") == [
+        {"role": "assistant", "content": "reply"},
+        {"role": "user", "content": "second"},
+    ]
+    assert history.get("phone2") == [{"role": "user", "content": "other chat"}]
+    with pytest.raises(MessageRevoked):
+        history.add("phone1", "user", "first", message_id="first-id")
+    history.revoke("phone1", "early-id")
+    with pytest.raises(MessageRevoked):
+        history.add("phone1", "user", "late delivery", message_id="early-id")
+
+
+def test_redis_revocation_hides_message_if_history_rewrite_fails(monkeypatch):
+    records = {}
+    redis = MagicMock()
+    redis.get.side_effect = lambda key: records.get(key)
+    redis.mget.side_effect = lambda keys: [records.get(key) for key in keys]
+    redis.setex.side_effect = lambda key, ttl, value: records.update({key: value})
+    redis.ttl.return_value = 100
+    monkeypatch.setattr("redis.from_url", lambda *args, **kwargs: redis)
+    history = RedisHistory("redis://test")
+    history.add("phone1", "user", "hello", message_id="message-id")
+    def fail_history_write(key, ttl, value):
+        if key == history._key("phone1"):
+            raise RuntimeError("unavailable")
+        records[key] = value
+    redis.setex.side_effect = fail_history_write
+    with pytest.raises(privacy.PrivacyError):
+        history.revoke("phone1", "message-id")
+    assert history.get("phone1") == []
+
+
+@pytest.mark.parametrize("backend", ["memory", "redis"])
+def test_staff_history_is_private_deduplicated_and_identified_to_model(backend, monkeypatch):
+    records = {}
+    if backend == "redis":
+        redis = MagicMock()
+        redis.get.side_effect = lambda key: records.get(key)
+        redis.mget.side_effect = lambda keys: [records.get(key) for key in keys]
+        redis.setex.side_effect = lambda key, ttl, value: records.update({key: value})
+        redis.ttl.side_effect = lambda key: 100 if key in records else -2
+        monkeypatch.setattr("redis.from_url", lambda *args, **kwargs: redis)
+        history = RedisHistory("redis://test")
+    else:
+        history = InMemoryHistory()
+
+    history.add("6591234567", "user", "Patient: Lim Kai En", message_id="patient-id")
+    history.add("6591234567", "staff", "Lim Kai En can come Tuesday.", message_id="staff-id")
+    history.add("6591234567", "staff", "Lim Kai En can come Tuesday.", message_id="staff-id")
+    messages = history.get("6591234567")
+    assert len(messages) == 2
+    assert messages[-1]["role"] == "staff"
+    assert "Lim Kai En" not in json.dumps(messages)
+    if backend == "redis":
+        assert "Lim Kai En" not in json.dumps(records)
+    request = privacy.prepare_request(
+        "Trusted instructions", messages, scope="whatsapp:6591234567",
+        config={}, knowledge="",
+    )
+    assert request.messages[-1]["role"] == "user"
+    assert request.messages[-1]["content"].startswith("[Staff message] ")
+    assert "Lim Kai En" not in json.dumps(request.messages)
+    assert "not by Sally" in request.system
+    history.revoke("6591234567", "staff-id")
+    assert len(history.get("6591234567")) == 1
+
+
 def test_in_memory_different_phones_isolated():
     h = InMemoryHistory()
     h.add("phone1", "user", "msg for 1")
@@ -39,6 +156,19 @@ def test_get_history_returns_in_memory_without_redis(monkeypatch):
     monkeypatch.delenv("REDIS_URL", raising=False)
     h = get_history()
     assert isinstance(h, InMemoryHistory)
+
+
+def test_redis_startup_failure_does_not_acknowledge_deletions_in_fallback(monkeypatch):
+    redis = MagicMock()
+    redis.ping.side_effect = RuntimeError("unavailable")
+    monkeypatch.setattr("redis.from_url", lambda *args, **kwargs: redis)
+    monkeypatch.setenv("REDIS_URL", "redis://test")
+    history = get_history()
+    with pytest.raises(privacy.PrivacyError):
+        history.revoke("phone1", "message-id")
+    for role in ("user", "staff"):
+        with pytest.raises(privacy.PrivacyError):
+            history.add_handover("phone1", role, "message", message_id="message-id")
 
 
 def test_user_and_assistant_history_are_sanitized_before_retention():

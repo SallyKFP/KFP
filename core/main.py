@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import html
 import hmac
 import json as json_lib
@@ -40,7 +41,7 @@ from core.handover import (
     is_consultation_booking_request,
     pause_dashboard_for_handover,
 )
-from core.dashboard_store import DashboardStore, normalize_phone
+from core.dashboard_store import ContextGapError, DashboardStore, normalize_phone
 from core.confirmation import (
     BOOKING_CONFIRMATION_INSTRUCTION,
     BOOKING_NOT_CONFIRMED,
@@ -51,7 +52,7 @@ from core.confirmation import (
     is_exact_reply,
     is_short_acknowledgement,
 )
-from core.history import get_history
+from core.history import MessageRevoked, get_history
 from core.privacy import PRIVACY_UNAVAILABLE, PrivacyError, remember_calendar_events, warm_privacy
 from core.patient_dates import validate_patient_dob
 from core.pending_booking import (
@@ -771,8 +772,8 @@ async def _sally_should_reply(phone: str, contact_label: str | None = None) -> b
             _dashboard_store.register_contact, "whatsapp", phone, contact_label
         )
     except Exception:
-        logger.error('Could not read dashboard switches; Sally will reply')
-        return True
+        logger.error('Could not read dashboard switches; message not processed')
+        raise HTTPException(status_code=503, detail="Dashboard storage is unavailable.")
 
 
 async def _save_confirmed_contact_label(
@@ -1042,6 +1043,12 @@ async def dashboard_preview(request: Request):
         try:
             global_enabled = await asyncio.to_thread(_dashboard_store.get_global_enabled)
             contacts = await asyncio.to_thread(_dashboard_store.list_contacts)
+            gaps_by_contact: dict[str, list[dict]] = {}
+            for gap in await asyncio.to_thread(_dashboard_store.list_all_handover_gaps):
+                gaps_by_contact.setdefault(gap["contact_id"], []).append(gap)
+            for contact in contacts:
+                if contact["channel"] == "whatsapp":
+                    contact["context_gaps"] = gaps_by_contact.get(contact["contact_id"], [])
         except Exception:
             logger.error('Could not load dashboard switches')
             return _dashboard_html_response("Could not load the switches. Please retry.", 503)
@@ -1127,9 +1134,45 @@ def _contact_row_html(contact: dict, csrf: str) -> str:
     escaped_csrf = html.escape(csrf, quote=True)
     escaped_channel = html.escape(channel, quote=True)
     escaped_contact_id = html.escape(contact_id, quote=True)
+    gaps = contact.get("context_gaps") or []
+    warning = ""
+    if gaps:
+        details = []
+        inputs = []
+        for gap in gaps:
+            timestamp = gap.get("sent_at")
+            when = (
+                datetime.fromtimestamp(timestamp, pytz.UTC).strftime("%d %b %Y %H:%M UTC")
+                if isinstance(timestamp, int) and 0 <= timestamp <= 4102444800
+                else "time unavailable"
+            )
+            status = "not confirmed saved" if gap["status"] == "pending" else "unavailable"
+            description = (
+                f'{gap["sender"]}, {gap["message_type"]}, {when} — {status}'
+            )
+            details.append(f"<li>{html.escape(description)}</li>")
+            inputs.append(
+                f'<input type="hidden" name="gap_id" '
+                f'value="{html.escape(str(gap["message_id"]), quote=True)}">'
+            )
+        warning = (
+            '<div class="context-warning"><p class="state off">'
+            'Missing conversation context: Sally cannot reply to this chat yet.</p>'
+            '<p>Check these messages in WhatsApp if available. '
+            'Their contents may not be in Sally’s memory.</p>'
+            f'<ul>{"".join(details)}</ul>'
+            '<form method="post" action="/dashboard/acknowledge-context">'
+            f'<input type="hidden" name="csrf_token" value="{escaped_csrf}">'
+            f'<input type="hidden" name="contact_id" value="{escaped_contact_id}">'
+            f'{"".join(inputs)}'
+            '<label><input type="checkbox" name="acknowledge" value="true" required> '
+            'I understand Sally may not see these messages or attachments.</label>'
+            '<button type="submit">Acknowledge missing context</button></form></div>'
+        )
     return (
         '<div class="contact-entry">'
         + row
+        + warning
         + '<form class="label-form" method="post" action="/dashboard/contact-label">'
         + f'<input type="hidden" name="csrf_token" value="{escaped_csrf}">'
         + f'<input type="hidden" name="channel" value="{escaped_channel}">'
@@ -1274,8 +1317,53 @@ async def dashboard_switch(request: Request):
                 raise HTTPException(status_code=404, detail="Unknown chat.")
         else:
             raise HTTPException(status_code=400, detail="Invalid switch.")
+    except ContextGapError:
+        raise HTTPException(
+            status_code=409, detail="Acknowledge missing conversation context on the dashboard first."
+        )
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid switch.")
+    return RedirectResponse("/dashboard", status_code=303)
+
+
+@app.post("/dashboard/acknowledge-context", include_in_schema=False)
+async def dashboard_acknowledge_context(request: Request):
+    if not _dashboard_session_username(request):
+        return RedirectResponse("/dashboard/login", status_code=303)
+    body = await request.body()
+    if len(body) > 32768:
+        raise HTTPException(status_code=413, detail="Request too large.")
+    fields = parse_qs(body.decode("utf-8", errors="replace"), keep_blank_values=True)
+    if not _csrf_matches(request, fields.get("csrf_token", [""])[0]):
+        raise HTTPException(status_code=403, detail="Invalid dashboard request token.")
+    if fields.get("acknowledge", [""])[0] != "true":
+        raise HTTPException(status_code=400, detail="Acknowledgement is required.")
+    if _dashboard_store is None:
+        raise HTTPException(status_code=503, detail="Dashboard storage is not configured.")
+    phone = fields.get("contact_id", [""])[0]
+    ids = fields.get("gap_id", [])
+    marker_id = "context-gap:" + hashlib.sha256("\0".join(sorted(ids)).encode()).hexdigest()
+
+    def mark_gap():
+        HISTORY.add_handover(
+            phone, "staff",
+            "Some messages or attachments are missing from this conversation. "
+            "Do not assume their contents.",
+            message_id=marker_id,
+        )
+
+    try:
+        await asyncio.to_thread(_dashboard_store.acknowledge_handover_gaps, phone, ids, mark_gap)
+    except ContextGapError:
+        raise HTTPException(status_code=409, detail="Warnings changed. Refresh the dashboard.")
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid contact.")
+    except PrivacyError:
+        logger.error("Could not save conversation context warning")
+        raise HTTPException(status_code=503, detail="Could not save the context warning.")
+    except Exception:
+        logger.error("Could not acknowledge conversation context warning")
+        raise HTTPException(status_code=503, detail="Could not acknowledge the context warning.")
     return RedirectResponse("/dashboard", status_code=303)
 
 
@@ -1355,6 +1443,54 @@ async def verify_webhook(
     raise HTTPException(status_code=403)
 
 
+async def _capture_whatsapp_handover(phone: str, message: dict, sender: str) -> None:
+    if _dashboard_store is None:
+        logger.error("Cannot capture handover: dashboard database is unavailable")
+        raise HTTPException(status_code=503, detail="Dashboard database is unavailable.")
+    message_id = message.get("id")
+    if (not isinstance(phone, str) or not re.fullmatch(r"[1-9][0-9]{9,14}", phone)
+            or not isinstance(message_id, str) or not message_id.strip()):
+        raise HTTPException(status_code=400, detail="Invalid handover message.")
+    raw_type = message.get("type")
+    message_type = (
+        raw_type if isinstance(raw_type, str) and re.fullmatch(r"[a-z_]{1,32}", raw_type)
+        else "unknown"
+    )
+    raw_timestamp = message.get("timestamp")
+    timestamp = None
+    if isinstance(raw_timestamp, str) and re.fullmatch(r"[0-9]{1,10}", raw_timestamp):
+        candidate = int(raw_timestamp)
+        if candidate <= 4102444800:
+            timestamp = candidate
+    text = message.get("text")
+    content = text.get("body") if isinstance(text, dict) else None
+
+    def save() -> bool:
+        if message_type != "text" or not isinstance(content, str) or not content.strip():
+            return False
+        try:
+            HISTORY.add_handover(
+                phone, "staff" if sender == "staff" else "user", content,
+                message_id=message_id,
+            )
+        except MessageRevoked:
+            return True
+        return True
+
+    try:
+        tracked = await asyncio.to_thread(
+            _dashboard_store.begin_handover_capture,
+            phone, message_id, sender, message_type, timestamp,
+        )
+        if tracked:
+            await asyncio.to_thread(
+                _dashboard_store.finish_handover_capture, phone, message_id, save
+            )
+    except Exception:
+        logger.error("Could not save handover message")
+        raise HTTPException(status_code=503, detail="Could not save handover message.")
+
+
 @app.post("/webhook")
 async def receive_message(request: Request):
     body = await request.body()
@@ -1372,6 +1508,30 @@ async def receive_message(request: Request):
         raise HTTPException(status_code=403, detail="Invalid signature")
 
     data = await request.json()
+    for entry in data.get("entry", []):
+        for change in entry.get("changes", []):
+            value = change.get("value", {})
+            for message in value.get("messages", []):
+                if not isinstance(message, dict) or message.get("type") != "revoke":
+                    continue
+                phone = message.get("from")
+                revoke = message.get("revoke")
+                original_id = revoke.get("original_message_id") if isinstance(revoke, dict) else None
+                if (not isinstance(phone, str) or not re.fullmatch(r"[1-9][0-9]{9,14}", phone)
+                        or not isinstance(original_id, str) or not original_id.strip()):
+                    raise HTTPException(status_code=400, detail="Invalid message deletion event.")
+                try:
+                    await asyncio.to_thread(HISTORY.revoke, phone, original_id)
+                    if _dashboard_store is not None:
+                        await asyncio.to_thread(
+                            _dashboard_store.discard_deleted_handover_event, phone, original_id
+                        )
+                except PrivacyError:
+                    logger.error("Could not remove deleted message from history")
+                    raise HTTPException(status_code=503, detail="Could not process message deletion.")
+                except Exception:
+                    logger.error("Could not update deleted handover message")
+                    raise HTTPException(status_code=503, detail="Could not process message deletion.")
     for entry in data.get("entry", []):
         for change in entry.get("changes", []):
             if change.get("field") != "smb_message_echoes":
@@ -1400,31 +1560,49 @@ async def receive_message(request: Request):
                     or not message_id.strip()
                 ):
                     raise HTTPException(status_code=400, detail="Invalid message echo.")
-                try:
-                    await asyncio.to_thread(_dashboard_store.pause_for_whatsapp_echo, phone, message_id)
-                except Exception:
-                    logger.error('Could not save pause for message echo')
-                    raise HTTPException(status_code=503, detail="Could not save chat pause.")
+                if echo.get("type") == "revoke":
+                    revoke = echo.get("revoke")
+                    original_id = revoke.get("original_message_id") if isinstance(revoke, dict) else None
+                    if not isinstance(original_id, str) or not original_id.strip():
+                        raise HTTPException(status_code=400, detail="Invalid message deletion event.")
+                    try:
+                        await asyncio.to_thread(HISTORY.revoke, phone, original_id)
+                        await asyncio.to_thread(
+                            _dashboard_store.discard_deleted_handover_event, phone, original_id
+                        )
+                    except Exception:
+                        logger.error("Could not remove deleted staff message")
+                        raise HTTPException(status_code=503, detail="Could not process message deletion.")
+                await _capture_whatsapp_handover(phone, echo, "staff")
 
-    try:
-        change = next(
-            change["value"]
-            for entry in data["entry"]
-            for change in entry["changes"]
-            if change.get("field") != "smb_message_echoes"
-        )
+    for entry in data.get("entry", []):
+        for item in entry.get("changes", []):
+            if item.get("field") == "smb_message_echoes":
+                continue
+            change = item.get("value", {})
+            for message in change.get("messages", []):
+                if isinstance(message, dict) and message.get("type") != "revoke":
+                    await _receive_whatsapp_message(change, message)
+    return Response(status_code=200)
 
-        # Ignore status updates (delivered, read, etc.)
-        if "statuses" in change:
-            return Response(status_code=200)
 
-        message = change["messages"][0]
-        phone = message["from"]
-        msg_type = message.get("type")
-
-    except (KeyError, IndexError, StopIteration):
-        return Response(status_code=200)
-
+async def _receive_whatsapp_message(change: dict, message: dict) -> None:
+    phone = message.get("from")
+    if not isinstance(phone, str) or not re.fullmatch(r"[1-9][0-9]{9,14}", phone):
+        raise HTTPException(status_code=400, detail="Invalid WhatsApp sender.")
+    msg_type = message.get("type")
+    message_id = message.get("id")
+    if _dashboard_store is not None and isinstance(message_id, str) and message_id:
+        try:
+            tracked = await asyncio.to_thread(
+                _dashboard_store.handover_event_exists, phone, message_id
+            )
+        except Exception:
+            logger.error("Could not check handover message")
+            raise HTTPException(status_code=503, detail="Dashboard database is unavailable.")
+        if tracked:
+            await _capture_whatsapp_handover(phone, message, "patient")
+            return
     contact_label = None
     for contact in change.get("contacts", []):
         if contact.get("wa_id") == phone:
@@ -1432,8 +1610,8 @@ async def receive_message(request: Request):
             contact_label = str(profile.get("name", "")).strip() or None
             break
     if not await _sally_should_reply(phone, contact_label):
-        logger.info('Message left for staff because Sally is switched off')
-        return Response(status_code=200)
+        await _capture_whatsapp_handover(phone, message, "patient")
+        return
 
     try:
         if msg_type == "text":
@@ -1442,38 +1620,46 @@ async def receive_message(request: Request):
             message_id = message.get("id")
             if not _first_delivery(phone, message_id):
                 logger.info('Duplicate media message delivery ignored')
-                return Response(status_code=200)
+                return
+            if _dashboard_store is not None:
+                try:
+                    await _capture_whatsapp_handover(phone, message, "patient")
+                except HTTPException:
+                    _forget_delivery(phone, message_id)
+                    raise
             await _send_whatsapp_handover(
                 phone,
                 UNSUPPORTED_FILE_HANDOVER_REASON,
                 "",
                 append_handover_notice=True,
             )
-            return Response(status_code=200)
+            return
 
     except (KeyError, IndexError):
-        return Response(status_code=200)
+        return
 
-    # Only messages Sally will actually handle are marked as seen, so a message
-    # left for staff can still be processed if it is sent again after a resume.
     message_id = message.get("id")
     if not _first_delivery(phone, message_id):
         logger.info('Duplicate message delivery ignored')
-        return Response(status_code=200)
+        return
 
     # Prevent concurrent processing for the same phone number
     if not _acquire_message_lock(phone):
         logger.info('Message queued in history while another request is processing')
         # Still add to history so the next response has context
         try:
-            HISTORY.add(phone, "user", user_text)
+            HISTORY.add(phone, "user", user_text, message_id=message_id)
+        except MessageRevoked:
+            return
         except PrivacyError:
             logger.error("Queued message not retained: privacy processing unavailable")
             await WA.send_text(phone, PRIVACY_UNAVAILABLE)
-        return Response(status_code=200)
+        return
 
     try:
-        await _process_message(phone, user_text)
+        await _process_message(phone, user_text, message_id=message_id)
+    except MessageRevoked:
+        return
     except PrivacyError:
         logger.error("Message processing blocked: private history unavailable")
         await WA.send_text(phone, PRIVACY_UNAVAILABLE)
@@ -1483,14 +1669,14 @@ async def receive_message(request: Request):
     finally:
         _release_message_lock(phone)
 
-    return Response(status_code=200)
-
-
-async def _process_message(phone: str, user_text: str):
+async def _process_message(phone: str, user_text: str, *, message_id: str | None = None):
     """Process a single message with lock already held."""
     # Get conversation history
     history = HISTORY.get(phone)
-    sanitized_user_message = HISTORY.add(phone, "user", user_text)
+    sanitized_user_message = (
+        HISTORY.add(phone, "user", user_text, message_id=message_id)
+        if message_id else HISTORY.add(phone, "user", user_text)
+    )
 
     key = f"whatsapp:{phone}"
     pending = PENDING_BOOKINGS.get(key)

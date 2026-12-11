@@ -4,7 +4,7 @@ import uuid
 import psycopg
 import pytest
 
-from core.dashboard_store import DashboardStore, normalize_phone
+from core.dashboard_store import ContextGapError, DashboardStore, normalize_phone
 
 
 @pytest.mark.parametrize(
@@ -57,13 +57,13 @@ def test_database_errors_are_not_silently_ignored(mocker):
 def test_whatsapp_profile_name_does_not_replace_canonical_label(mocker):
     conn = mocker.MagicMock()
     mocker.patch("core.dashboard_store.psycopg.connect").return_value.__enter__.return_value = conn
-    conn.execute.return_value.fetchone.return_value = (True,)
+    conn.execute.return_value.fetchone.side_effect = [(True,), None]
 
     assert DashboardStore("postgresql://unused").register_contact(
         "whatsapp", "6591234567", "Meta Profile"
     )
 
-    statement, params = conn.execute.call_args.args
+    statement, params = conn.execute.call_args_list[0].args
     assert "whatsapp_profile_name" in statement
     assert "canonical_label" not in statement
     assert "dashboard_contacts.whatsapp_profile_name" in statement
@@ -141,6 +141,185 @@ def test_echo_pause_propagates_upsert_error_to_transaction(mocker):
 def test_echo_pause_rejects_missing_identifiers(contact_id, message_id):
     with pytest.raises(ValueError):
         DashboardStore("postgresql://unused").pause_for_whatsapp_echo(contact_id, message_id)
+
+
+def test_handover_echo_records_pause_and_pending_in_one_transaction(mocker):
+    context = mocker.patch("core.dashboard_store.psycopg.connect").return_value
+    conn = context.__enter__.return_value
+    conn.execute.side_effect = [
+        mocker.Mock(rowcount=1),
+        mocker.Mock(),
+        mocker.Mock(fetchone=mocker.Mock(return_value=(1,))),
+        mocker.Mock(),
+        mocker.Mock(fetchone=mocker.Mock(return_value=("6591234567", "staff"))),
+    ]
+
+    assert DashboardStore("postgresql://unused").begin_handover_capture(
+        "6591234567", "echo-1", "staff", "text", 1700000000
+    )
+    statements = [call.args[0] for call in conn.execute.call_args_list]
+    assert "dashboard_processed_echoes" in statements[0]
+    assert "dashboard_contacts" in statements[1]
+    assert "dashboard_handover_events" in statements[3]
+    context.__exit__.assert_called_once_with(None, None, None)
+
+
+def test_handover_old_echo_does_not_create_new_capture(mocker):
+    conn = mocker.patch("core.dashboard_store.psycopg.connect").return_value.__enter__.return_value
+    conn.execute.side_effect = [
+        mocker.Mock(rowcount=0),
+        mocker.Mock(fetchone=mocker.Mock(return_value=(1,))),
+        mocker.Mock(fetchone=mocker.Mock(return_value=None)),
+    ]
+
+    assert not DashboardStore("postgresql://unused").begin_handover_capture(
+        "6591234567", "old-echo", "staff", "text", None
+    )
+    assert not any(
+        "INSERT INTO dashboard_handover_events" in call.args[0]
+        for call in conn.execute.call_args_list
+    )
+
+
+def test_handover_capture_failure_leaves_pending_transaction_uncommitted(mocker):
+    context = mocker.patch("core.dashboard_store.psycopg.connect").return_value
+    conn = context.__enter__.return_value
+    conn.execute.side_effect = [
+        mocker.Mock(),
+        mocker.Mock(fetchone=mocker.Mock(return_value=("pending", "text"))),
+    ]
+    save = mocker.Mock(side_effect=RuntimeError("history unavailable"))
+
+    with pytest.raises(RuntimeError, match="history unavailable"):
+        DashboardStore("postgresql://unused").finish_handover_capture(
+            "6591234567", "message-1", save
+        )
+    assert conn.execute.call_count == 2
+    assert context.__exit__.call_args.args[0] is RuntimeError
+
+
+def test_handover_capture_does_not_resave_acknowledged_event(mocker):
+    conn = mocker.patch("core.dashboard_store.psycopg.connect").return_value.__enter__.return_value
+    conn.execute.side_effect = [
+        mocker.Mock(),
+        mocker.Mock(fetchone=mocker.Mock(return_value=("acknowledged", "text"))),
+    ]
+    save = mocker.Mock()
+
+    DashboardStore("postgresql://unused").finish_handover_capture(
+        "6591234567", "message-1", save
+    )
+    save.assert_not_called()
+
+
+def test_handover_acknowledgement_rejects_stale_warning(mocker):
+    context = mocker.patch("core.dashboard_store.psycopg.connect").return_value
+    conn = context.__enter__.return_value
+    conn.execute.side_effect = [
+        mocker.Mock(),
+        mocker.Mock(fetchall=mocker.Mock(return_value=[("message-1",), ("message-2",)])),
+    ]
+    mark_gap = mocker.Mock()
+
+    with pytest.raises(ContextGapError):
+        DashboardStore("postgresql://unused").acknowledge_handover_gaps(
+            "6591234567", ["message-1"], mark_gap
+        )
+    mark_gap.assert_not_called()
+    assert context.__exit__.call_args.args[0] is ContextGapError
+
+
+def test_handover_acknowledgement_does_not_clear_gap_when_marker_fails(mocker):
+    context = mocker.patch("core.dashboard_store.psycopg.connect").return_value
+    conn = context.__enter__.return_value
+    conn.execute.side_effect = [
+        mocker.Mock(),
+        mocker.Mock(fetchall=mocker.Mock(return_value=[("message-1",)])),
+    ]
+    mark_gap = mocker.Mock(side_effect=RuntimeError("history unavailable"))
+
+    with pytest.raises(RuntimeError, match="history unavailable"):
+        DashboardStore("postgresql://unused").acknowledge_handover_gaps(
+            "6591234567", ["message-1"], mark_gap
+        )
+    assert conn.execute.call_count == 2
+    assert context.__exit__.call_args.args[0] is RuntimeError
+
+
+def test_contact_cannot_be_enabled_with_unacknowledged_handover_gap(mocker):
+    conn = mocker.patch("core.dashboard_store.psycopg.connect").return_value.__enter__.return_value
+    conn.execute.side_effect = [
+        mocker.Mock(),
+        mocker.Mock(fetchone=mocker.Mock(return_value=(1,))),
+    ]
+    with pytest.raises(ContextGapError):
+        DashboardStore("postgresql://unused").set_contact_enabled(
+            "whatsapp", "6591234567", True
+        )
+    assert conn.execute.call_count == 2
+
+
+def test_contact_with_gap_does_not_reply_even_when_switch_is_on(mocker):
+    conn = mocker.patch("core.dashboard_store.psycopg.connect").return_value.__enter__.return_value
+    conn.execute.side_effect = [
+        mocker.Mock(fetchone=mocker.Mock(return_value=(True,))),
+        mocker.Mock(fetchone=mocker.Mock(return_value=(1,))),
+    ]
+    assert not DashboardStore("postgresql://unused").register_contact("whatsapp", "6591234567")
+
+
+@pytest.mark.parametrize(
+    "sender,message_type,sent_at",
+    [("unknown", "text", None), ("staff", "bad type", None),
+     ("patient", "text", True), ("patient", "text", -1)],
+)
+def test_handover_capture_rejects_invalid_metadata(sender, message_type, sent_at):
+    with pytest.raises(ValueError):
+        DashboardStore("postgresql://unused").begin_handover_capture(
+            "6591234567", "message-1", sender, message_type, sent_at
+        )
+
+
+@pytest.mark.skipif(
+    not os.environ.get("DASHBOARD_TEST_DATABASE_URL"),
+    reason="Set DASHBOARD_TEST_DATABASE_URL to a dedicated test database.",
+)
+def test_postgresql_handover_capture_and_acknowledgement():
+    url = os.environ["DASHBOARD_TEST_DATABASE_URL"]
+    store = DashboardStore(url)
+    phone = "65" + str(uuid.uuid4().int % 10**13).zfill(13)
+    echo_id = "test-" + uuid.uuid4().hex
+    image_id = "test-" + uuid.uuid4().hex
+    store.initialize()
+    try:
+        assert store.begin_handover_capture(phone, echo_id, "staff", "text", 1700000000)
+        assert store.list_handover_gaps(phone)[0]["message_id"] == echo_id
+        saved = []
+        store.finish_handover_capture(phone, echo_id, lambda: saved.append("text") or True)
+        assert store.set_contact_enabled("whatsapp", phone, True)
+        assert store.begin_handover_capture(phone, echo_id, "staff", "text", 1700000000)
+        store.finish_handover_capture(phone, echo_id, lambda: saved.append("duplicate") or True)
+        assert saved == ["text"]
+        row = next(r for r in store.list_contacts() if r["contact_id"] == phone)
+        assert row["bot_enabled"] is True
+        assert store.begin_handover_capture(phone, image_id, "patient", "image", None)
+        store.finish_handover_capture(phone, image_id, lambda: False)
+        assert not store.register_contact("whatsapp", phone)
+        with pytest.raises(ContextGapError):
+            store.set_contact_enabled("whatsapp", phone, True)
+        with pytest.raises(ContextGapError):
+            store.acknowledge_handover_gaps(phone, [], lambda: None)
+        marked = []
+        store.acknowledge_handover_gaps(phone, [image_id], lambda: marked.append(True))
+        assert marked == [True]
+        assert store.list_handover_gaps(phone) == []
+        store.finish_handover_capture(phone, image_id, lambda: saved.append("late") or True)
+        assert saved == ["text"]
+    finally:
+        with psycopg.connect(url) as conn:
+            conn.execute("DELETE FROM dashboard_handover_events WHERE message_id IN (%s, %s)", (echo_id, image_id))
+            conn.execute("DELETE FROM dashboard_processed_echoes WHERE message_id = %s", (echo_id,))
+            conn.execute("DELETE FROM dashboard_contacts WHERE channel = 'whatsapp' AND contact_id = %s", (phone,))
 
 
 @pytest.mark.skipif(

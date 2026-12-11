@@ -5,6 +5,7 @@ No message content is kept.
 """
 
 import re
+from collections.abc import Callable
 
 import psycopg
 from psycopg.rows import dict_row
@@ -12,6 +13,10 @@ from psycopg.rows import dict_row
 CHANNELS = ("whatsapp", "telegram")
 DEFAULT_COUNTRY_CODE = "65"
 INDONESIA_COUNTRY_CODE = "62"
+
+
+class ContextGapError(ValueError):
+    """The conversation has unresolved context gaps."""
 
 
 def normalize_phone(raw: str, default_country_code: str = DEFAULT_COUNTRY_CODE) -> str | None:
@@ -97,6 +102,22 @@ class DashboardStore:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS dashboard_handover_events (
+                    message_id TEXT PRIMARY KEY,
+                    contact_id TEXT NOT NULL,
+                    sender TEXT NOT NULL CHECK (sender IN ('patient', 'staff')),
+                    message_type TEXT NOT NULL,
+                    sent_at BIGINT,
+                    status TEXT NOT NULL CHECK (status IN ('pending', 'saved', 'gap', 'acknowledged'))
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS dashboard_handover_events_contact_status "
+                "ON dashboard_handover_events (contact_id, status)"
+            )
 
     def register_contact(
         self, channel: str, contact_id: str, contact_label: str | None = None
@@ -138,7 +159,16 @@ class DashboardStore:
                 """,
                 (channel, contact_id, channel, label, channel, label),
             ).fetchone()
-        return bool(row[0]) if row else True
+            if row is None:
+                raise RuntimeError("Dashboard settings are missing.")
+            enabled = bool(row[0])
+            if enabled and channel == "whatsapp":
+                gap = conn.execute(
+                    "SELECT 1 FROM dashboard_handover_events WHERE contact_id = %s "
+                    "AND status IN ('pending', 'gap') LIMIT 1", (contact_id,),
+                ).fetchone()
+                enabled = not bool(gap)
+        return enabled
 
     def is_contact_enabled(self, channel: str, contact_id: str) -> bool:
         """Read-only check: False if the global switch or this contact's switch is off."""
@@ -226,6 +256,17 @@ class DashboardStore:
     def set_contact_enabled(self, channel: str, contact_id: str, enabled: bool) -> bool:
         contact_id = _validate(channel, contact_id)
         with psycopg.connect(self._database_url) as conn:
+            if channel == "whatsapp" and enabled:
+                conn.execute(
+                    "SELECT 1 FROM dashboard_contacts WHERE channel = %s "
+                    "AND contact_id = %s FOR UPDATE", (channel, contact_id),
+                )
+                gap = conn.execute(
+                    "SELECT 1 FROM dashboard_handover_events WHERE contact_id = %s "
+                    "AND status IN ('pending', 'gap') LIMIT 1", (contact_id,),
+                ).fetchone()
+                if gap:
+                    raise ContextGapError("Acknowledge the missing conversation context first.")
             cursor = conn.execute(
                 "UPDATE dashboard_contacts SET bot_enabled = %s, updated_at = CURRENT_TIMESTAMP, "
                 "handover_reason = CASE WHEN %s THEN NULL ELSE handover_reason END "
@@ -269,6 +310,149 @@ class DashboardStore:
                 (contact_id,),
             )
         return True
+
+    def begin_handover_capture(
+        self, contact_id: str, message_id: str, sender: str, message_type: str,
+        sent_at: int | None,
+    ) -> bool:
+        """Record a pending capture, pausing a new staff echo in the same transaction.
+
+        Return False for an echo handled before capture tracking existed.
+        """
+        contact_id = _validate("whatsapp", contact_id)
+        if (sender not in {"patient", "staff"} or not isinstance(message_id, str)
+                or not message_id.strip() or not isinstance(message_type, str)
+                or not re.fullmatch(r"[a-z_]{1,32}", message_type)
+                or (sent_at is not None and
+                    (type(sent_at) is not int or not 0 <= sent_at <= 4102444800))):
+            raise ValueError("Invalid handover message.")
+        with psycopg.connect(self._database_url) as conn:
+            old_echo = False
+            if sender == "staff":
+                inserted = conn.execute(
+                    "INSERT INTO dashboard_processed_echoes (message_id) VALUES (%s) "
+                    "ON CONFLICT DO NOTHING", (message_id,),
+                )
+                old_echo = not inserted.rowcount
+                if inserted.rowcount:
+                    conn.execute(
+                        "INSERT INTO dashboard_contacts (channel, contact_id, bot_enabled) "
+                        "VALUES ('whatsapp', %s, FALSE) ON CONFLICT (channel, contact_id) "
+                        "DO UPDATE SET bot_enabled = FALSE, updated_at = CURRENT_TIMESTAMP",
+                        (contact_id,),
+                    )
+            contact = conn.execute(
+                "SELECT 1 FROM dashboard_contacts WHERE channel = 'whatsapp' "
+                "AND contact_id = %s FOR UPDATE", (contact_id,),
+            ).fetchone()
+            if not contact:
+                raise ValueError("Handover contact is missing.")
+            if not old_echo:
+                conn.execute(
+                    "INSERT INTO dashboard_handover_events "
+                    "(message_id, contact_id, sender, message_type, sent_at, status) "
+                    "VALUES (%s, %s, %s, %s, %s, 'pending') ON CONFLICT DO NOTHING",
+                    (message_id, contact_id, sender, message_type, sent_at),
+                )
+            event = conn.execute(
+                "SELECT contact_id, sender FROM dashboard_handover_events WHERE message_id = %s",
+                (message_id,),
+            ).fetchone()
+            if not event:
+                return False
+            if event != (contact_id, sender):
+                raise ValueError("Handover message ID belongs to another event.")
+            return True
+
+    def finish_handover_capture(
+        self, contact_id: str, message_id: str, save: Callable[[], bool]
+    ) -> None:
+        """Save under the contact lock; the callback must tolerate transaction retries."""
+        contact_id = _validate("whatsapp", contact_id)
+        with psycopg.connect(self._database_url) as conn:
+            conn.execute(
+                "SELECT 1 FROM dashboard_contacts WHERE channel = 'whatsapp' "
+                "AND contact_id = %s FOR UPDATE", (contact_id,),
+            )
+            row = conn.execute(
+                "SELECT status, message_type FROM dashboard_handover_events "
+                "WHERE message_id = %s AND contact_id = %s FOR UPDATE",
+                (message_id, contact_id),
+            ).fetchone()
+            if not row:
+                raise ValueError("Handover message is missing.")
+            if row[0] != "pending":
+                return
+            status = "saved" if save() else "gap"
+            conn.execute(
+                "UPDATE dashboard_handover_events SET status = %s WHERE message_id = %s",
+                (status, message_id),
+            )
+
+    def acknowledge_handover_gaps(
+        self, contact_id: str, expected_ids: list[str], mark_gap: Callable[[], None]
+    ) -> None:
+        """Acknowledge the exact set shown after retaining an idempotent context marker."""
+        contact_id = _validate("whatsapp", contact_id)
+        with psycopg.connect(self._database_url) as conn:
+            conn.execute(
+                "SELECT 1 FROM dashboard_contacts WHERE channel = 'whatsapp' "
+                "AND contact_id = %s FOR UPDATE", (contact_id,),
+            )
+            rows = conn.execute(
+                "SELECT message_id FROM dashboard_handover_events WHERE contact_id = %s "
+                "AND status IN ('pending', 'gap') ORDER BY message_id FOR UPDATE",
+                (contact_id,),
+            ).fetchall()
+            ids = [row[0] for row in rows]
+            if ids != sorted(expected_ids):
+                raise ContextGapError("Conversation warnings changed. Refresh the dashboard.")
+            if ids:
+                mark_gap()
+                conn.execute(
+                    "UPDATE dashboard_handover_events SET status = 'acknowledged' "
+                    "WHERE contact_id = %s AND status IN ('pending', 'gap')",
+                    (contact_id,),
+                )
+
+    def list_handover_gaps(self, contact_id: str) -> list[dict]:
+        contact_id = _validate("whatsapp", contact_id)
+        with psycopg.connect(self._database_url, row_factory=dict_row) as conn:
+            return conn.execute(
+                "SELECT message_id, sender, message_type, sent_at, status "
+                "FROM dashboard_handover_events WHERE contact_id = %s "
+                "AND status IN ('pending', 'gap') ORDER BY message_id", (contact_id,),
+            ).fetchall()
+
+    def list_all_handover_gaps(self) -> list[dict]:
+        with psycopg.connect(self._database_url, row_factory=dict_row) as conn:
+            return conn.execute(
+                "SELECT contact_id, message_id, sender, message_type, sent_at, status "
+                "FROM dashboard_handover_events WHERE status IN ('pending', 'gap') "
+                "ORDER BY contact_id, message_id"
+            ).fetchall()
+
+    def handover_event_exists(self, contact_id: str, message_id: str) -> bool:
+        contact_id = _validate("whatsapp", contact_id)
+        with psycopg.connect(self._database_url) as conn:
+            return bool(conn.execute(
+                "SELECT 1 FROM dashboard_handover_events "
+                "WHERE contact_id = %s AND message_id = %s",
+                (contact_id, message_id),
+            ).fetchone())
+
+    def discard_deleted_handover_event(self, contact_id: str, message_id: str) -> None:
+        contact_id = _validate("whatsapp", contact_id)
+        with psycopg.connect(self._database_url) as conn:
+            conn.execute(
+                "SELECT 1 FROM dashboard_contacts WHERE channel = 'whatsapp' "
+                "AND contact_id = %s FOR UPDATE", (contact_id,),
+            )
+            conn.execute(
+                "UPDATE dashboard_handover_events SET status = 'saved' "
+                "WHERE contact_id = %s AND message_id = %s "
+                "AND status IN ('pending', 'gap')", (contact_id, message_id),
+            )
 
     def list_contacts(self) -> list[dict]:
         with psycopg.connect(self._database_url, row_factory=dict_row) as conn:

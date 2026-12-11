@@ -480,7 +480,9 @@ def test_360dialog_webhook_uses_platform_signature(mocker, monkeypatch):
     )
 
     assert response.status_code == 200
-    process.assert_awaited_once_with("15551234567", "I need help from a consultant")
+    process.assert_awaited_once_with(
+        "15551234567", "I need help from a consultant", message_id="wamid.test-message"
+    )
 
 
 def test_webhook_status_update_ignored():
@@ -515,6 +517,115 @@ def _post_signed_webhook(payload):
     )
 
 
+def test_revoke_webhook_removes_message_even_when_chat_is_off(mocker, monkeypatch):
+    history = mocker.MagicMock()
+    monkeypatch.setattr("core.main.HISTORY", history)
+    should_reply = mocker.patch("core.main._sally_should_reply", new_callable=mocker.AsyncMock)
+    send = mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
+    payload = {"entry": [{"changes": [{"value": {"messages": [{
+        "from": "15551234567", "id": "revoke-id", "type": "revoke",
+        "revoke": {"original_message_id": "original-id"},
+    }]}}]}]}
+
+    assert _post_signed_webhook(payload).status_code == 200
+    history.revoke.assert_called_once_with("15551234567", "original-id")
+    should_reply.assert_not_awaited()
+    send.assert_not_awaited()
+
+
+def test_revoke_webhook_returns_error_when_history_is_unavailable(mocker, monkeypatch):
+    from core.privacy import PrivacyError
+    history = mocker.MagicMock()
+    history.revoke.side_effect = PrivacyError()
+    monkeypatch.setattr("core.main.HISTORY", history)
+    payload = {"entry": [{"changes": [{"value": {"messages": [{
+        "from": "15551234567", "id": "revoke-id", "type": "revoke",
+        "revoke": {"original_message_id": "original-id"},
+    }]}}]}]}
+
+    assert _post_signed_webhook(payload).status_code == 503
+
+
+def test_revoke_webhook_rejects_missing_original_message_id(mocker, monkeypatch):
+    history = mocker.MagicMock()
+    monkeypatch.setattr("core.main.HISTORY", history)
+    payload = {"entry": [{"changes": [{"value": {"messages": [{
+        "from": "15551234567", "type": "revoke", "revoke": {},
+    }]}}]}]}
+
+    assert _post_signed_webhook(payload).status_code == 400
+    history.revoke.assert_not_called()
+
+
+def test_revoke_and_later_message_in_same_webhook_are_both_handled(mocker, monkeypatch):
+    history = mocker.MagicMock()
+    monkeypatch.setattr("core.main.HISTORY", history)
+    monkeypatch.setattr("core.main._sally_should_reply", mocker.AsyncMock(return_value=True))
+    process = mocker.patch("core.main._process_message", new_callable=mocker.AsyncMock)
+    payload = json.loads(_whatsapp_text_body())
+    messages = payload["entry"][0]["changes"][0]["value"]["messages"]
+    messages.insert(0, {
+        "from": "15551234567", "id": "revoke-id", "type": "revoke",
+        "revoke": {"original_message_id": "original-id"},
+    })
+
+    assert _post_signed_webhook(payload).status_code == 200
+    history.revoke.assert_called_once_with("15551234567", "original-id")
+    process.assert_awaited_once_with(
+        "15551234567", "I need help from a consultant", message_id="wamid.test-message"
+    )
+
+
+def test_revoking_a_processed_message_removes_it_from_whatsapp_history(mocker, monkeypatch):
+    from core import privacy
+    from core.history import InMemoryHistory
+
+    monkeypatch.setattr(privacy, "get_mapping_store", lambda: privacy.MappingStore())
+    detector = mocker.MagicMock()
+    detector.public_values.return_value = set()
+    detector.spans.return_value = []
+    monkeypatch.setattr(privacy, "get_detector", lambda: detector)
+    history = InMemoryHistory()
+    monkeypatch.setattr("core.main.HISTORY", history)
+    monkeypatch.setattr("core.main._sally_should_reply", mocker.AsyncMock(return_value=True))
+    mocker.patch("core.main._handle_whatsapp_attendance_confirmation",
+                 new_callable=mocker.AsyncMock, return_value=False)
+    mocker.patch("core.main.get_ai_response", return_value="Thank you.")
+    mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
+    mocker.patch("core.main.CONFIG", {"modules": {"booking": False}})
+    payload = json.loads(_whatsapp_text_body())
+    assert _post_signed_webhook(payload).status_code == 200
+    assert history.get("15551234567")[0]["content"] == "I need help from a consultant"
+
+    revoke = {"entry": [{"changes": [{"value": {"messages": [{
+        "from": "15551234567", "type": "revoke",
+        "revoke": {"original_message_id": "wamid.test-message"},
+    }]}}]}]}
+    assert _post_signed_webhook(revoke).status_code == 200
+    assert history.get("15551234567") == [{"role": "assistant", "content": "Thank you."}]
+
+
+def test_revoke_before_original_message_does_not_generate_a_reply(mocker, monkeypatch):
+    from core.history import InMemoryHistory
+
+    history = InMemoryHistory()
+    monkeypatch.setattr("core.main.HISTORY", history)
+    monkeypatch.setattr("core.main._sally_should_reply", mocker.AsyncMock(return_value=True))
+    ai = mocker.patch("core.main.get_ai_response")
+    send = mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
+    payload = json.loads(_whatsapp_text_body())
+    messages = payload["entry"][0]["changes"][0]["value"]["messages"]
+    messages.insert(0, {
+        "from": "15551234567", "type": "revoke",
+        "revoke": {"original_message_id": "wamid.test-message"},
+    })
+
+    assert _post_signed_webhook(payload).status_code == 200
+    assert history.get("15551234567") == []
+    ai.assert_not_called()
+    send.assert_not_awaited()
+
+
 def test_message_echo_pauses_each_recipient_across_entries(mocker, monkeypatch):
     store = mocker.MagicMock()
     monkeypatch.setattr("core.main._dashboard_store", store)
@@ -533,10 +644,10 @@ def test_message_echo_pauses_each_recipient_across_entries(mocker, monkeypatch):
     response = _post_signed_webhook(payload)
 
     assert response.status_code == 200
-    assert store.pause_for_whatsapp_echo.call_args_list == [
-        mocker.call("6591234567", "echo-1"),
-        mocker.call("6598765432", "echo-2"),
-        mocker.call("628123456789", "echo-3"),
+    assert store.begin_handover_capture.call_args_list == [
+        mocker.call("6591234567", "echo-1", "staff", "text", None),
+        mocker.call("6598765432", "echo-2", "staff", "image", None),
+        mocker.call("628123456789", "echo-3", "staff", "text", None),
     ]
     process.assert_not_awaited()
 
@@ -545,7 +656,7 @@ def test_message_echo_pauses_each_recipient_across_entries(mocker, monkeypatch):
 def test_message_echo_returns_error_if_pause_cannot_be_saved(mocker, monkeypatch, reason):
     store = mocker.MagicMock() if reason == "database_error" else None
     if store is not None:
-        store.pause_for_whatsapp_echo.side_effect = RuntimeError("database unavailable")
+        store.begin_handover_capture.side_effect = RuntimeError("database unavailable")
     monkeypatch.setattr("core.main._dashboard_store", store)
     payload = {"entry": [{"changes": [_echo_change({"id": "echo-1", "to": "6591234567"})]}]}
 
@@ -559,7 +670,7 @@ def test_message_echo_rejects_malformed_entries(mocker, monkeypatch, echo):
     monkeypatch.setattr("core.main._dashboard_store", store)
     response = _post_signed_webhook({"entry": [{"changes": [_echo_change(echo)]}]})
     assert response.status_code == 400
-    store.pause_for_whatsapp_echo.assert_not_called()
+    store.begin_handover_capture.assert_not_called()
 
 
 def test_message_echo_rejects_wrong_number_and_invalid_signature(mocker, monkeypatch):
@@ -570,12 +681,13 @@ def test_message_echo_rejects_wrong_number_and_invalid_signature(mocker, monkeyp
     payload = {"entry": [{"changes": [change]}]}
     assert _post_signed_webhook(payload).status_code == 400
     assert client.post("/webhook", json=payload).status_code == 403
-    store.pause_for_whatsapp_echo.assert_not_called()
+    store.begin_handover_capture.assert_not_called()
 
 
 def test_message_echo_pauses_before_a_batched_incoming_message(mocker, monkeypatch):
     store = mocker.MagicMock()
     store.register_contact.return_value = False
+    store.handover_event_exists.return_value = False
     monkeypatch.setattr("core.main._dashboard_store", store)
     process = mocker.patch("core.main._process_message", new_callable=mocker.AsyncMock)
     incoming = json.loads(_whatsapp_text_body())["entry"][0]["changes"][0]
@@ -584,47 +696,112 @@ def test_message_echo_pauses_before_a_batched_incoming_message(mocker, monkeypat
     ]}]}
 
     assert _post_signed_webhook(payload).status_code == 200
-    assert store.pause_for_whatsapp_echo.call_count == 1
+    assert store.begin_handover_capture.call_args_list[0] == mocker.call(
+        "15551234567", "echo-1", "staff", "unknown", None
+    )
     store.register_contact.assert_called_once_with("whatsapp", "15551234567", "Alex Parent")
     process.assert_not_awaited()
 
 
+class HandoverFakeStore:
+    def __init__(self):
+        self.enabled = {}
+        self.events = {}
+        self.global_enabled = True
+
+    def begin_handover_capture(self, phone, message_id, sender, message_type, sent_at):
+        key = (phone, message_id)
+        if key not in self.events:
+            if sender == "staff":
+                self.enabled[phone] = False
+            self.events[key] = {
+                "message_id": message_id, "sender": sender, "message_type": message_type,
+                "sent_at": sent_at, "status": "pending",
+            }
+        return True
+
+    def finish_handover_capture(self, phone, message_id, save):
+        event = self.events[(phone, message_id)]
+        if event["status"] == "pending":
+            event["status"] = "saved" if save() else "gap"
+
+    def handover_event_exists(self, phone, message_id):
+        return (phone, message_id) in self.events
+
+    def discard_deleted_handover_event(self, phone, message_id):
+        event = self.events.get((phone, message_id))
+        if event and event["status"] in ("pending", "gap"):
+            event["status"] = "saved"
+
+    def register_contact(self, channel, phone, label=None):
+        return self.enabled.setdefault(phone, True) and self.global_enabled and not self.list_handover_gaps(phone)
+
+    def get_global_enabled(self):
+        return self.global_enabled
+
+    def set_global_enabled(self, enabled):
+        self.global_enabled = enabled
+
+    def get_new_contacts_enabled(self):
+        return True
+
+    def list_contacts(self):
+        return [
+            {"channel": "whatsapp", "contact_id": phone, "contact_label": None, "bot_enabled": enabled}
+            for phone, enabled in self.enabled.items()
+        ]
+
+    def list_handover_gaps(self, phone):
+        return [
+            event for (number, _), event in self.events.items()
+            if number == phone and event["status"] in ("pending", "gap")
+        ]
+
+    def list_all_handover_gaps(self):
+        return [
+            {"contact_id": number, **event} for (number, _), event in self.events.items()
+            if event["status"] in ("pending", "gap")
+        ]
+
+    def set_contact_enabled(self, channel, phone, enabled):
+        from core.dashboard_store import ContextGapError
+        if enabled and self.list_handover_gaps(phone):
+            raise ContextGapError()
+        self.enabled[phone] = enabled
+        return True
+
+    def pause_for_handover(self, channel, phone, reason):
+        self.enabled[phone] = False
+
+    def acknowledge_handover_gaps(self, phone, expected_ids, mark_gap):
+        from core.dashboard_store import ContextGapError
+        gaps = self.list_handover_gaps(phone)
+        if sorted(event["message_id"] for event in gaps) != sorted(expected_ids):
+            raise ContextGapError()
+        if gaps:
+            mark_gap()
+            for event in gaps:
+                event["status"] = "acknowledged"
+
+
 def test_human_takeover_stays_paused_until_dashboard_resume(dashboard_client, mocker, monkeypatch):
-    class FakeStore:
-        def __init__(self):
-            self.enabled = {}
-            self.seen = set()
+    from core import privacy
+    from core.history import InMemoryHistory
 
-        def pause_for_whatsapp_echo(self, phone, message_id):
-            if message_id in self.seen:
-                return False
-            self.seen.add(message_id)
-            self.enabled[phone] = False
-            return True
-
-        def register_contact(self, channel, phone, label=None):
-            return self.enabled.setdefault(phone, True)
-
-        def get_global_enabled(self):
-            return True
-
-        def get_new_contacts_enabled(self):
-            return True
-
-        def list_contacts(self):
-            return [
-                {"channel": "whatsapp", "contact_id": phone, "contact_label": None, "bot_enabled": enabled}
-                for phone, enabled in self.enabled.items()
-            ]
-
-        def set_contact_enabled(self, channel, phone, enabled):
-            self.enabled[phone] = enabled
-            return True
-
-    store = FakeStore()
+    monkeypatch.setattr(privacy, "get_mapping_store", lambda: privacy.MappingStore())
+    detector = mocker.MagicMock()
+    detector.public_values.return_value = set()
+    detector.spans.return_value = []
+    monkeypatch.setattr(privacy, "get_detector", lambda: detector)
+    history = InMemoryHistory()
+    monkeypatch.setattr("core.main.HISTORY", history)
+    store = HandoverFakeStore()
     monkeypatch.setattr("core.main._dashboard_store", store)
     process = mocker.patch("core.main._process_message", new_callable=mocker.AsyncMock)
-    echo = {"entry": [{"changes": [_echo_change({"id": "echo-1", "to": "15551234567"})]}]}
+    echo = {"entry": [{"changes": [_echo_change({
+        "id": "echo-1", "to": "15551234567", "type": "text",
+        "text": {"body": "Staff can help."},
+    })]}]}
     incoming = json.loads(_whatsapp_text_body())
     other_incoming = json.loads(_whatsapp_text_body())
     other_value = other_incoming["entry"][0]["changes"][0]["value"]
@@ -635,6 +812,10 @@ def test_human_takeover_stays_paused_until_dashboard_resume(dashboard_client, mo
     assert _post_signed_webhook(other_incoming).status_code == 200
     assert process.await_count == 1
     assert process.await_args.args[0] == "15557654321"
+    assert history.get("15551234567") == [
+        {"role": "staff", "content": "Staff can help."},
+        {"role": "user", "content": "I need help from a consultant"},
+    ]
 
     _dashboard_login_as(dashboard_client, "staff", "test-dashboard-password")
     dashboard = dashboard_client.get("/dashboard")
@@ -645,8 +826,233 @@ def test_human_takeover_stays_paused_until_dashboard_resume(dashboard_client, mo
     assert response.status_code == 200
     assert _post_signed_webhook(echo).status_code == 200
     assert _post_signed_webhook(incoming).status_code == 200
+    assert process.await_count == 1
+    incoming["entry"][0]["changes"][0]["value"]["messages"][0]["id"] = "next-message"
+    assert _post_signed_webhook(incoming).status_code == 200
     assert process.await_count == 2
     assert process.await_args.args[0] == "15551234567"
+
+
+def test_missing_attachment_requires_acknowledgement_even_after_global_resume(
+    dashboard_client, mocker, monkeypatch
+):
+    from core import privacy
+    from core.history import InMemoryHistory
+
+    monkeypatch.setattr(privacy, "get_mapping_store", lambda: privacy.MappingStore())
+    detector = mocker.MagicMock()
+    detector.public_values.return_value = set()
+    detector.spans.return_value = []
+    monkeypatch.setattr(privacy, "get_detector", lambda: detector)
+    history = InMemoryHistory()
+    monkeypatch.setattr("core.main.HISTORY", history)
+    store = HandoverFakeStore()
+    store.enabled["15551234567"] = True
+    store.global_enabled = False
+    monkeypatch.setattr("core.main._dashboard_store", store)
+    process = mocker.patch("core.main._process_message", new_callable=mocker.AsyncMock)
+    incoming = json.loads(_whatsapp_text_body())
+    message = incoming["entry"][0]["changes"][0]["value"]["messages"][0]
+    message.update({"id": "image-1", "type": "image", "timestamp": "1700000000"})
+    assert _post_signed_webhook(incoming).status_code == 200
+    assert store.list_handover_gaps("15551234567")[0]["message_type"] == "image"
+
+    _dashboard_login_as(dashboard_client, "staff", "test-dashboard-password")
+    page = dashboard_client.get("/dashboard")
+    assert "Missing conversation context" in page.text
+    assert "patient, image, 14 Nov 2023 22:13 UTC" in page.text
+    csrf = _dashboard_csrf(page)
+    response = dashboard_client.post("/dashboard/switch", data={
+        "csrf_token": csrf, "scope": "contact", "channel": "whatsapp",
+        "contact_id": "15551234567", "enabled": "true",
+    })
+    assert response.status_code == 409
+    assert dashboard_client.post("/dashboard/switch", data={
+        "csrf_token": csrf, "scope": "global", "enabled": "true",
+    }).status_code == 200
+    text = json.loads(_whatsapp_text_body())
+    text["entry"][0]["changes"][0]["value"]["messages"][0]["id"] = "text-after-image"
+    assert _post_signed_webhook(text).status_code == 200
+    process.assert_not_awaited()
+
+    ack = {
+        "csrf_token": csrf, "contact_id": "15551234567",
+        "gap_id": "image-1", "acknowledge": "true",
+    }
+    assert dashboard_client.post("/dashboard/acknowledge-context", data={
+        **ack, "acknowledge": "",
+    }).status_code == 400
+    assert dashboard_client.post("/dashboard/acknowledge-context", data={
+        **ack, "csrf_token": "invalid",
+    }).status_code == 403
+    assert dashboard_client.post("/dashboard/acknowledge-context", data={
+        **ack, "gap_id": "wrong-id",
+    }).status_code == 409
+    assert dashboard_client.post("/dashboard/acknowledge-context", data=ack).status_code == 200
+    assert store.list_handover_gaps("15551234567") == []
+    assert "missing from this conversation" in history.get("15551234567")[-1]["content"]
+    text["entry"][0]["changes"][0]["value"]["messages"][0]["id"] = "new-message"
+    assert _post_signed_webhook(text).status_code == 200
+    process.assert_awaited_once()
+
+
+def test_failed_handover_save_remains_pending_and_retry_finishes(mocker, monkeypatch):
+    from core.privacy import PrivacyError
+
+    history = mocker.MagicMock()
+    history.add_handover.side_effect = [PrivacyError(), "saved"]
+    monkeypatch.setattr("core.main.HISTORY", history)
+    store = HandoverFakeStore()
+    store.enabled["15551234567"] = False
+    monkeypatch.setattr("core.main._dashboard_store", store)
+    payload = json.loads(_whatsapp_text_body())
+
+    assert _post_signed_webhook(payload).status_code == 503
+    assert store.list_handover_gaps("15551234567")[0]["status"] == "pending"
+    assert _post_signed_webhook(payload).status_code == 200
+    assert store.list_handover_gaps("15551234567") == []
+    assert history.add_handover.call_count == 2
+    assert _post_signed_webhook(payload).status_code == 200
+    assert history.add_handover.call_count == 2
+
+
+def test_deleted_patient_attachment_clears_its_warning(mocker, monkeypatch):
+    history = mocker.MagicMock()
+    monkeypatch.setattr("core.main.HISTORY", history)
+    store = HandoverFakeStore()
+    store.enabled["15551234567"] = False
+    monkeypatch.setattr("core.main._dashboard_store", store)
+    payload = json.loads(_whatsapp_text_body())
+    message = payload["entry"][0]["changes"][0]["value"]["messages"][0]
+    message.update({"id": "image-1", "type": "image"})
+    assert _post_signed_webhook(payload).status_code == 200
+    assert len(store.list_handover_gaps("15551234567")) == 1
+    revoke = {"entry": [{"changes": [{"value": {"messages": [{
+        "from": "15551234567", "type": "revoke",
+        "revoke": {"original_message_id": "image-1"},
+    }]}}]}]}
+
+    assert _post_signed_webhook(revoke).status_code == 200
+    assert store.list_handover_gaps("15551234567") == []
+    assert _post_signed_webhook(payload).status_code == 200
+    assert store.list_handover_gaps("15551234567") == []
+    history.revoke.assert_called_once_with("15551234567", "image-1")
+
+
+def test_whatsapp_store_failure_does_not_allow_reply(mocker, monkeypatch):
+    store = mocker.MagicMock()
+    store.handover_event_exists.return_value = False
+    store.register_contact.side_effect = RuntimeError("unavailable")
+    monkeypatch.setattr("core.main._dashboard_store", store)
+    process = mocker.patch("core.main._process_message", new_callable=mocker.AsyncMock)
+    assert _post_signed_webhook(json.loads(_whatsapp_text_body())).status_code == 503
+    process.assert_not_awaited()
+
+
+def test_batched_off_messages_are_both_captured(mocker, monkeypatch):
+    history = mocker.MagicMock()
+    monkeypatch.setattr("core.main.HISTORY", history)
+    store = HandoverFakeStore()
+    store.enabled["15551234567"] = False
+    monkeypatch.setattr("core.main._dashboard_store", store)
+    payload = json.loads(_whatsapp_text_body())
+    messages = payload["entry"][0]["changes"][0]["value"]["messages"]
+    messages.append({
+        "id": "second-message", "from": "15551234567", "type": "text",
+        "text": {"body": "Please call me."},
+    })
+
+    assert _post_signed_webhook(payload).status_code == 200
+    assert [call.args[2] for call in history.add_handover.call_args_list] == [
+        "I need help from a consultant", "Please call me.",
+    ]
+
+
+def test_attachment_received_while_on_is_a_handover_gap(mocker, monkeypatch):
+    history = mocker.MagicMock()
+    monkeypatch.setattr("core.main.HISTORY", history)
+    store = HandoverFakeStore()
+    monkeypatch.setattr("core.main._dashboard_store", store)
+    send = mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
+    payload = json.loads(_whatsapp_text_body())
+    message = payload["entry"][0]["changes"][0]["value"]["messages"][0]
+    message.update({"id": "image-while-on", "type": "image"})
+
+    assert _post_signed_webhook(payload).status_code == 200
+    assert store.enabled["15551234567"] is False
+    assert store.list_handover_gaps("15551234567")[0]["message_id"] == "image-while-on"
+    send.assert_awaited_once()
+
+
+def test_sally_receives_handover_context_after_resume(mocker, monkeypatch):
+    from core import privacy
+    from core.history import InMemoryHistory
+
+    mappings = privacy.MappingStore()
+    monkeypatch.setattr(privacy, "get_mapping_store", lambda: mappings)
+    detector = mocker.MagicMock()
+    detector.public_values.return_value = set()
+    detector.spans.return_value = []
+    monkeypatch.setattr(privacy, "get_detector", lambda: detector)
+    history = InMemoryHistory()
+    monkeypatch.setattr("core.main.HISTORY", history)
+    store = HandoverFakeStore()
+    monkeypatch.setattr("core.main._dashboard_store", store)
+    monkeypatch.setattr("core.main.CONFIG", {"modules": {"booking": False}})
+    mocker.patch("core.main._handle_whatsapp_attendance_confirmation",
+                 new_callable=mocker.AsyncMock, return_value=False)
+    model = mocker.patch("core.main.get_ai_response", return_value="Thank you.")
+    send = mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
+    staff = {"entry": [{"changes": [_echo_change({
+        "id": "staff-1", "to": "15551234567", "type": "text",
+        "text": {"body": "We can offer Wednesday."},
+    })]}]}
+    patient = json.loads(_whatsapp_text_body())
+    patient_message = patient["entry"][0]["changes"][0]["value"]["messages"][0]
+    patient_message["text"]["body"] = "Wednesday works."
+
+    assert _post_signed_webhook(staff).status_code == 200
+    assert _post_signed_webhook(patient).status_code == 200
+    store.set_contact_enabled("whatsapp", "15551234567", True)
+    patient_message["id"] = "next-message"
+    patient_message["text"]["body"] = "What time?"
+    assert _post_signed_webhook(patient).status_code == 200
+
+    previous = model.call_args.args[1]
+    assert [(item["role"], str(item["content"])) for item in previous] == [
+        ("staff", "We can offer Wednesday."), ("user", "Wednesday works."),
+    ]
+    prepared = privacy.prepare_request(
+        "Instructions", previous, scope="whatsapp:15551234567", config={}, knowledge=""
+    )
+    assert prepared.messages[0]["content"] == "[Staff message] We can offer Wednesday."
+    send.assert_awaited_once_with("15551234567", "Thank you.")
+
+
+def test_staff_deletion_removes_captured_message(mocker, monkeypatch):
+    from core import privacy
+    from core.history import InMemoryHistory
+
+    monkeypatch.setattr(privacy, "get_mapping_store", lambda: privacy.MappingStore())
+    detector = mocker.MagicMock()
+    detector.public_values.return_value = set()
+    detector.spans.return_value = []
+    monkeypatch.setattr(privacy, "get_detector", lambda: detector)
+    history = InMemoryHistory()
+    monkeypatch.setattr("core.main.HISTORY", history)
+    store = HandoverFakeStore()
+    monkeypatch.setattr("core.main._dashboard_store", store)
+    staff = {"entry": [{"changes": [_echo_change({
+        "id": "staff-1", "to": "15551234567", "type": "text",
+        "text": {"body": "Please come on Tuesday."},
+    })]}]}
+    assert _post_signed_webhook(staff).status_code == 200
+    revoke = {"entry": [{"changes": [_echo_change({
+        "id": "staff-revoke", "to": "15551234567", "type": "revoke",
+        "revoke": {"original_message_id": "staff-1"},
+    })]}]}
+    assert _post_signed_webhook(revoke).status_code == 200
+    assert history.get("15551234567") == []
 
 
 def _whatsapp_text_body():
@@ -671,6 +1077,7 @@ def _whatsapp_text_body():
 def test_whatsapp_contact_is_registered_and_switch_controls_reply(mocker, monkeypatch, should_reply):
     store = mocker.MagicMock()
     store.register_contact.return_value = should_reply
+    store.handover_event_exists.return_value = False
     monkeypatch.setattr("core.main._dashboard_store", store)
     monkeypatch.setattr("core.main.validate_webhook_signature", lambda *args: True)
     process = mocker.AsyncMock(return_value=None)
