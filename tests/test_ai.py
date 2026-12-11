@@ -22,6 +22,92 @@ def test_configured_model_is_claude_haiku_5_5():
     assert MODEL == "claude-haiku-5-5"
 
 
+@pytest.mark.parametrize(
+    "message,history,expected_model",
+    [
+        ("Hello", [], "claude-haiku-5-5"),
+        ("Yes", [{"role": "staff", "content": "Please confirm."}], "claude-haiku-5-5"),
+        ("Can I change my appointment?", [], "claude-haiku-5-5"),
+        ("What is your address? How do I get there?", [], "claude-sonnet-5-5"),
+        ("Can I change the day and also ask about fees?", [], "claude-sonnet-5-5"),
+        ("I would like to book two appointments.", [], "claude-sonnet-5-5"),
+        ("I want appointments for my son and daughter.", [], "claude-sonnet-5-5"),
+        ("I spoke with your colleague last week.", [], "claude-sonnet-5-5"),
+        (
+            "What did we discuss earlier?",
+            [{"role": "staff", "content": "We can discuss the appointment."}],
+            "claude-sonnet-5-5",
+        ),
+        (
+            "Actually, change it.",
+            [{"role": "assistant", "content": "Tuesday is available."}],
+            "claude-sonnet-5-5",
+        ),
+        ("Actually, change it.", [], "claude-haiku-5-5"),
+    ],
+)
+def test_model_routing_uses_local_rules(monkeypatch, message, history, expected_model):
+    calls = []
+
+    class FakeMessages:
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            return SimpleNamespace(content=[SimpleNamespace(type="text", text="Reply")])
+
+    monkeypatch.setattr("core.ai.get_client", lambda: SimpleNamespace(messages=FakeMessages()))
+    get_ai_response(message, history, {"client": {"name": "Test"}, "modules": {}}, "")
+
+    assert len(calls) == 1
+    assert calls[0]["model"] == expected_model
+    if history and history[0]["role"] == "staff":
+        assert calls[0]["messages"][0]["content"].startswith("[Staff message]")
+
+
+def test_complex_response_retry_uses_the_same_model(monkeypatch):
+    calls = []
+
+    class FakeMessages:
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                return SimpleNamespace(content=[], stop_reason="max_tokens")
+            return SimpleNamespace(
+                content=[SimpleNamespace(type="text", text="Reply")],
+                stop_reason="end_turn",
+            )
+
+    monkeypatch.setattr("core.ai.get_client", lambda: SimpleNamespace(messages=FakeMessages()))
+    get_ai_response(
+        "What is your address? How do I get there?",
+        [],
+        {"client": {"name": "Test"}, "modules": {}},
+        "",
+    )
+
+    assert [call["model"] for call in calls] == ["claude-sonnet-5-5"] * 2
+    assert calls[0]["max_tokens"] < calls[1]["max_tokens"]
+
+
+def test_compound_request_does_not_stop_at_a_single_faq_answer(monkeypatch):
+    calls = []
+
+    class FakeMessages:
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            return SimpleNamespace(content=[SimpleNamespace(type="text", text="Reply")])
+
+    monkeypatch.setattr("core.ai.get_client", lambda: SimpleNamespace(messages=FakeMessages()))
+    get_ai_response(
+        "Can I change the day and also ask about fees?",
+        [],
+        {"client": {"name": "Test"}, "modules": {}},
+        "FAQ ID: appointment_fees\nANSWER: Initial evaluation: SGD 300.\n",
+    )
+
+    assert len(calls) == 1
+    assert calls[0]["model"] == "claude-sonnet-5-5"
+
+
 def test_extract_booking_intent_present():
     response = 'Great, your appointment is confirmed. {"intent": "booking_confirmed", "service": "Dental Cleaning", "date": "2026-03-17", "time": "10:00", "location": "Downtown Office", "user_name": "Jane"}'
     intent, visible = extract_booking_intent(response)

@@ -15,6 +15,7 @@ from core.handover import has_admin_handover_promise
 logger = logging.getLogger(__name__)
 
 MODEL = "claude-haiku-5-5"
+COMPLEX_MODEL = "claude-sonnet-5-5"
 MAX_TOKENS = 4096
 RETRY_MAX_TOKENS = 16384
 
@@ -1057,7 +1058,49 @@ def _multi_part_question_count(user_message: str) -> int:
 
 
 def _is_multi_part_query(user_message: str) -> bool:
-    return _multi_part_question_count(user_message) > 1
+    return _multi_part_question_count(user_message) > 1 or bool(
+        re.search(r"\b(?:and also|as well as|plus)\b", user_message, re.IGNORECASE)
+    )
+
+
+def _select_model(user_message: str, history: list[dict]) -> str:
+    if _is_multi_part_query(user_message):
+        return COMPLEX_MODEL
+
+    if re.search(
+        r"\b(?:two|three|four|five|six|seven|eight|nine|ten|[2-9]\d*)\s+"
+        r"(?:children|kids|patients|appointments|bookings)\b"
+        r"|\bboth\s+(?:(?:my|our|the)\s+)?(?:children|kids|patients|appointments|bookings)\b",
+        user_message,
+        re.IGNORECASE,
+    ) or (
+        re.search(r"\bson\b", user_message, re.IGNORECASE)
+        and re.search(r"\bdaughter\b", user_message, re.IGNORECASE)
+    ):
+        return COMPLEX_MODEL
+
+    earlier_discussion = re.search(
+        r"\b(?:spoke|spoken|talked|discussed|said|told|mentioned|earlier|"
+        r"previously|before|yesterday|last\s+(?:week|month|time))\b",
+        user_message,
+        re.IGNORECASE,
+    )
+    staff_reference = re.search(
+        r"\b(?:staff|colleague|receptionist|administrator|administrative team|"
+        r"your team|consultant|physiotherapist)\b",
+        user_message,
+        re.IGNORECASE,
+    )
+    recent_staff = any(message.get("role") == "staff" for message in history[-8:])
+    if earlier_discussion and (staff_reference or recent_staff):
+        return COMPLEX_MODEL
+
+    if history and re.search(
+        r"\b(?:actually|sorry|instead)\b", user_message, re.IGNORECASE
+    ) and re.search(r"\b(?:it|that|this|those|them)\b", user_message, re.IGNORECASE):
+        return COMPLEX_MODEL
+
+    return MODEL
 
 
 def _multi_part_clinic_answer(
@@ -1722,8 +1765,11 @@ def get_ai_response(
     except PrivacyError:
         logger.error("Anthropic request blocked: privacy processing unavailable")
         return PRIVACY_UNAVAILABLE
+    model = _select_model(user_message, history)
+    if model == COMPLEX_MODEL:
+        logger.info("Complex conversation routed to Sonnet")
     resp = get_client().messages.create(
-        model=MODEL,
+        model=model,
         max_tokens=MAX_TOKENS,
         system=prepared.system,
         messages=prepared.messages,
@@ -1732,7 +1778,7 @@ def get_ai_response(
         # A reply cut off by the limit can end mid-sentence or mid-JSON; never send it.
         logger.warning("Model reply hit the output limit; retrying with a higher limit")
         resp = get_client().messages.create(
-            model=MODEL,
+            model=model,
             max_tokens=RETRY_MAX_TOKENS,
             system=prepared.system,
             messages=prepared.messages,

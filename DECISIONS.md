@@ -4,11 +4,11 @@ Technical decisions made during development, with rationale. Written for hiring 
 
 ## Claude over GPT for conversation
 
-**Decision:** Use Anthropic Claude Haiku 5.5 (`claude-haiku-5-5`) as the conversational AI.
+**Decision:** Use Anthropic Claude Haiku 5.5 (`claude-haiku-5-5`) by default and Claude Sonnet 5.5 (`claude-sonnet-5-5`) for selected complex conversations.
 
-**Why:** Claude follows system prompt instructions more reliably than GPT for structured output extraction. The bot needs to generate natural conversational responses AND emit structured JSON intents — Claude does this consistently without breaking the conversation flow. Haiku is selected for its speed and cost profile for real-time WhatsApp conversations.
+**Why:** Claude follows system prompt instructions more reliably than GPT for structured output extraction. The bot needs to generate natural conversational responses AND emit structured JSON intents. Haiku is selected for its speed and cost profile; local rules select Sonnet for some multi-part requests, requests involving multiple patients or appointments, references to staff conversations, and contextual corrections.
 
-**Trade-off:** Vendor lock-in to Anthropic. Mitigated by keeping the AI module (`core/ai.py`) isolated — swapping to another provider requires changing one file.
+**Trade-off:** Routing rules can miss complex requests or select Sonnet unnecessarily; Sonnet may cost more and take longer. Vendor lock-in to Anthropic is mitigated by keeping the AI module (`core/ai.py`) isolated.
 
 ## Intent extraction over function calling
 

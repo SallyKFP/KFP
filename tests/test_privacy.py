@@ -167,7 +167,14 @@ def test_sanitization_failure_never_calls_anthropic(monkeypatch, failure):
     api.assert_not_called()
 
 
-def test_actual_anthropic_arguments_and_restored_booking(monkeypatch):
+@pytest.mark.parametrize(
+    "extra,expected_model",
+    [
+        ("", "claude-haiku-5-5"),
+        (" And also answer my question.", "claude-sonnet-5-5"),
+    ],
+)
+def test_actual_anthropic_arguments_and_restored_booking(monkeypatch, extra, expected_model):
     calls = []
 
     def create(**kwargs):
@@ -188,9 +195,10 @@ def test_actual_anthropic_arguments_and_restored_booking(monkeypatch):
     monkeypatch.setattr("core.ai.get_client", lambda: SimpleNamespace(messages=SimpleNamespace(create=create)))
     answer = get_ai_response(
         "Patient: Lim Kai En\nDOB: 2020-05-03\nParent: Ong Mei Lin\n"
-        "Book Initial evaluation on 2030-01-07 at 10:00. Use my WhatsApp number.",
+        "Book Initial evaluation on 2030-01-07 at 10:00. Use my WhatsApp number." + extra,
         [], CONFIG, "", whatsapp_phone="6591234567",
     )
+    assert calls[0]["model"] == expected_model
     payload = json.dumps(calls)
     for secret in ("Lim Kai En", "Ong Mei Lin", "2020-05-03", "6591234567"):
         assert secret not in payload
