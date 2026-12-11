@@ -85,7 +85,9 @@ from modules.booking.calendar import (
     validate_patient_age_group,
     validate_booking_slot,
 )
-from modules.booking.availability import check_availability_range, check_slot_availability
+from modules.booking.availability import (
+    availability_range_with_time_constraints, check_availability_range, check_slot_availability,
+)
 from modules.booking.consultants import (
     allocate_consultant,
     configured_consultants,
@@ -2169,6 +2171,7 @@ async def _process_message(phone: str, user_text: str, *, message_id: str | None
 
     if intent and intent.get("intent") == "availability_range_check":
         try:
+            intent = availability_range_with_time_constraints(intent, user_text, history)
             response = await asyncio.to_thread(
                 check_availability_range,
                 CONFIG,

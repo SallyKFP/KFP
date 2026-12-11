@@ -60,7 +60,9 @@ from modules.booking.calendar import (
     patient_age_group,
     validate_booking_slot,
 )
-from modules.booking.availability import check_availability_range, format_unavailable_slot
+from modules.booking.availability import (
+    availability_range_with_time_constraints, check_availability_range, format_unavailable_slot,
+)
 from modules.booking.consultants import (
     allocate_consultant,
     configured_consultants,
@@ -1649,6 +1651,7 @@ async def _handle_update(
         return
     if intent and intent.get("intent") == "availability_range_check":
         try:
+            intent = availability_range_with_time_constraints(intent, user_text, conversation)
             response = await asyncio.to_thread(
                 check_availability_range,
                 config,

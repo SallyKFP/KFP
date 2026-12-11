@@ -1682,6 +1682,118 @@ async def test_whatsapp_availability_range_intent_returns_calendar_results(mocke
 
 
 @pytest.mark.asyncio
+async def test_whatsapp_availability_preserves_morning_after_service_question(mocker):
+    from core.main import _process_message
+
+    history = mocker.MagicMock()
+    history.get.return_value = [
+        {"role": "user", "content": "Any availability in the mornings next week?"},
+        {"role": "assistant", "content": "Which service would you like?"},
+    ]
+    mocker.patch("core.main.HISTORY", history)
+    mocker.patch("core.main.CONFIG", {"modules": {"booking": True}})
+    mocker.patch(
+        "core.main._handle_whatsapp_attendance_confirmation",
+        new_callable=mocker.AsyncMock,
+        return_value=False,
+    )
+    mocker.patch(
+        "core.main.get_ai_response",
+        return_value=(
+            '{"intent": "availability_range_check", "service": "Initial evaluation", '
+            '"start_date": "2026-12-14", "end_date": "2026-12-20"}'
+        ),
+    )
+    range_check = mocker.patch("core.main.check_availability_range", return_value="Available.")
+    mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
+
+    await _process_message("6591234567", "Initial evaluation")
+
+    assert range_check.call_args.args[1]["time_of_day"] == "morning"
+
+
+@pytest.mark.asyncio
+async def test_whatsapp_combined_availability_search_filters_real_calendar_results(mocker):
+    from datetime import date, time, timedelta
+    from core.main import _process_message
+    from modules.booking.calendar import Slot
+
+    monday = date(2027, 1, 4)
+    config = {
+        "client": {"timezone": "Asia/Singapore"},
+        "modules": {"booking": True},
+        "booking": {
+            "business_hours": {"start": "08:00", "end": "18:00"},
+            "services": [{"name": "Initial evaluation", "duration_minutes": 60}],
+            "locations": [{"name": "Main clinic", "days": ["monday", "tuesday"]}],
+        },
+    }
+    history = mocker.MagicMock()
+    history.get.return_value = []
+    mocker.patch("core.main.HISTORY", history)
+    mocker.patch("core.main.CONFIG", config)
+    mocker.patch(
+        "core.main._handle_whatsapp_attendance_confirmation",
+        new_callable=mocker.AsyncMock, return_value=False,
+    )
+    mocker.patch(
+        "core.main.get_ai_response",
+        return_value=(
+            '{"intent":"availability_range_check","service":"Initial evaluation",'
+            '"start_date":"2027-01-04","end_date":"2027-01-05",'
+            '"alternatives":[{"exact_time":"10:00"},'
+            '{"weekdays":["tuesday"],"exact_time":"14:00"}]}'
+        ),
+    )
+    calendar = mocker.MagicMock()
+    calendar.find_available_slots.return_value = [
+        Slot(monday, time(10), "Main clinic"),
+        Slot(monday, time(14), "Main clinic"),
+        Slot(monday + timedelta(days=1), time(14), "Main clinic"),
+    ]
+    mocker.patch("core.main._get_calendar_client", return_value=calendar)
+    send = mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
+
+    await _process_message("6591234567", "Next five appointments at 10am or 2pm on Tuesdays")
+
+    response = send.await_args.args[1]
+    assert "Monday, 04 January at 10:00" in response
+    assert "Tuesday, 05 January at 14:00" in response
+    assert "Monday, 04 January at 14:00" not in response
+
+
+@pytest.mark.asyncio
+async def test_whatsapp_range_availability_uses_requested_time_not_rejected_time(mocker):
+    from core.main import _process_message
+
+    history = mocker.MagicMock()
+    history.get.return_value = []
+    mocker.patch("core.main.HISTORY", history)
+    mocker.patch("core.main.CONFIG", {"modules": {"booking": True}})
+    mocker.patch(
+        "core.main._handle_whatsapp_attendance_confirmation",
+        new_callable=mocker.AsyncMock,
+        return_value=False,
+    )
+    mocker.patch(
+        "core.main.get_ai_response",
+        return_value=(
+            '{"intent": "availability_range_check", "service": "Initial evaluation", '
+            '"start_date": "2026-12-14", "end_date": "2026-12-27"}'
+        ),
+    )
+    range_check = mocker.patch("core.main.check_availability_range", return_value="Available.")
+    mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
+
+    await _process_message(
+        "6591234567",
+        "8am is too early. Any 10am appointments? Give me a list of 10am appointments.",
+    )
+
+    assert range_check.call_args.args[1]["exact_time"] == "10:00"
+
+
+@pytest.mark.asyncio
 async def test_yes_does_not_confirm_booking_or_reminder_after_booking_summary(mocker, isolated_pending_bookings):
     from core.main import _process_message
 

@@ -1,5 +1,7 @@
 import calendar
-from datetime import date, datetime
+import re
+from dataclasses import dataclass
+from datetime import date, datetime, time
 from typing import Callable
 
 import pytz
@@ -14,6 +16,264 @@ from modules.booking.consultants import allocate_consultant
 
 MAX_AVAILABILITY_RANGE_MONTHS = 3
 MAX_AVAILABILITY_RESULTS = 10
+_EXPLICIT_TIME = re.compile(
+    r"\b(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?\s*(?P<ampm>a\.?m\.?|p\.?m\.?)\b"
+    r"|\b(?P<hour24>\d{1,2}):(?P<minute24>\d{2})\b",
+    re.IGNORECASE,
+)
+
+
+def _mentioned_times(text: str) -> set[str]:
+    times = set()
+    for match in _EXPLICIT_TIME.finditer(text):
+        before = text[max(0, match.start() - 20):match.start()]
+        after = text[match.end():]
+        if re.search(r"\b(?:not|except|avoid|no|don't want|cannot do|can't do)\s*$", before, re.IGNORECASE):
+            continue
+        if re.match(
+            r"\s*(?:(?:is|was|are|'s)\s+)?(?:too early|too late|doesn't work|does not work)\b",
+            after,
+            re.IGNORECASE,
+        ):
+            continue
+        hour = int(match.group("hour") or match.group("hour24"))
+        minute = int(match.group("minute") or match.group("minute24") or "0")
+        ampm = match.group("ampm")
+        if ampm:
+            if not 1 <= hour <= 12:
+                raise ValueError("Please specify a valid appointment time.")
+            hour = hour % 12 + (12 if ampm.lower().startswith("p") else 0)
+        if hour > 23 or minute > 59:
+            raise ValueError("Please specify a valid appointment time.")
+        times.add(f"{hour:02d}:{minute:02d}")
+    return times
+
+
+def _mentioned_exact_time(text: str) -> str | None:
+    times = _mentioned_times(text)
+    if times and (
+        re.search(r"\b(?:from|after|before|until|between)\s+\d", text, re.IGNORECASE)
+        or re.search(r"\b(?:onwards?|or later|or earlier|and later)\b", text, re.IGNORECASE)
+    ):
+        raise ValueError("Please clarify the requested appointment time range.")
+    if len(times) > 1:
+        raise ValueError("Please clarify the requested appointment times.")
+    return next(iter(times)) if times else None
+
+
+def _mentioned_result_limit(text: str) -> int | None:
+    words = (
+        "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+        "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen",
+        "seventeen", "eighteen", "nineteen", "twenty",
+    )
+    match = re.search(
+        r"\b(?:next|first|show me|give me)\s+(\d+|" + "|".join(words) + r")"
+        r"\s+(?:available\s+)?(?:\d{1,2}(?::\d{2})?\s*(?:am|pm)\s+)?"
+        r"(?:appointments?|slots?|options?|times?)\b",
+        text, re.IGNORECASE,
+    )
+    if not match:
+        return None
+    value = match.group(1).lower()
+    return int(value) if value.isdigit() else words.index(value) + 1
+
+
+def _mentioned_time_of_day(text: str) -> str | None:
+    text = re.sub(r"^\s*good\s+morning\b[!,.\s]*", "", text, flags=re.IGNORECASE)
+    periods = re.findall(r"\b(morning|afternoon)s?\b", text, re.IGNORECASE)
+    if periods and re.search(
+        r"\b(?:no|not|avoid|except|without)\s+(?:in\s+)?(?:the\s+)?"
+        r"(?:morning|afternoon)s?\b",
+        text,
+        re.IGNORECASE,
+    ):
+        raise ValueError("Please clarify whether you would like morning or afternoon availability.")
+    if len({period.casefold() for period in periods}) > 1:
+        return "any"
+    if periods:
+        return periods[0].casefold()
+    if re.search(r"\b(?:any\s*time|anytime|all day|no time preference)\b", text, re.IGNORECASE):
+        return "any"
+    return None
+
+
+def _constraint_context(user_message: str, history: list[dict]) -> str:
+    constraint_words = (
+        r"\b(?:morning|afternoon|monday|tuesday|wednesday|thursday|friday|saturday|sunday)s?\b"
+    )
+    if _mentioned_times(user_message) or re.search(constraint_words, user_message, re.IGNORECASE):
+        return user_message
+    if history and history[-1].get("role") == "assistant":
+        for message in reversed(history[-8:]):
+            content = str(message.get("content", ""))
+            if message.get("role") == "assistant" and "?" not in content:
+                break
+            if message.get("role") == "user" and (
+                _mentioned_times(content) or re.search(constraint_words, content, re.IGNORECASE)
+            ):
+                return content
+    return user_message
+
+
+def availability_range_with_time_constraints(intent: dict, user_message: str, history: list[dict]) -> dict:
+    result = dict(intent)
+    limit = _mentioned_result_limit(user_message)
+    if limit is None and history and history[-1].get("role") == "assistant":
+        for message in reversed(history[-8:]):
+            content = str(message.get("content", ""))
+            if message.get("role") == "assistant" and "?" not in content:
+                break
+            if message.get("role") == "user":
+                limit = _mentioned_result_limit(content)
+                if limit is not None:
+                    break
+    if limit is not None:
+        result["limit"] = limit
+    constraint_text = _constraint_context(user_message, history)
+    if "alternatives" in result:
+        alternatives = result["alternatives"]
+        if not isinstance(alternatives, list):
+            raise ValueError("Please clarify the requested appointment filters.")
+        represented_times = {
+            alternative[key]
+            for alternative in alternatives if isinstance(alternative, dict)
+            for key in ("exact_time", "earliest_time", "latest_time")
+            if isinstance(alternative.get(key), str)
+        }
+        if not _mentioned_times(constraint_text).issubset(represented_times):
+            raise ValueError("Please clarify the requested appointment times.")
+        requested_days = {
+            day.lower() for day in re.findall(
+                r"\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday)s\b",
+                constraint_text, re.IGNORECASE,
+            )
+        }
+        represented_days = {
+            day.lower()
+            for alternative in alternatives if isinstance(alternative, dict)
+            for day in (alternative.get("weekdays") if isinstance(alternative.get("weekdays"), list) else [])
+            if isinstance(day, str)
+        }
+        if not requested_days.issubset(represented_days):
+            raise ValueError("Please clarify the requested appointment weekdays.")
+        period = _mentioned_time_of_day(constraint_text)
+        if period in ("morning", "afternoon") and not any(
+            isinstance(item, dict) and item.get("time_of_day") == period
+            for item in alternatives
+        ):
+            raise ValueError("Please clarify the requested time of day.")
+        boundary_pattern = re.compile(
+            r"\b(from|after|before|until)\s+(" + _EXPLICIT_TIME.pattern + r")",
+            re.IGNORECASE,
+        )
+        for match in boundary_pattern.finditer(constraint_text):
+            value = next(iter(_mentioned_times(match.group(2))))
+            operator = match.group(1).lower()
+            key = "earliest" if operator in ("from", "after") else "latest"
+            inclusive = operator in ("from", "until")
+            if not any(
+                isinstance(item, dict) and item.get(f"{key}_time") == value
+                and item.get(f"{key}_inclusive", True) is inclusive
+                for item in alternatives
+            ):
+                raise ValueError("Please clarify the requested appointment time range.")
+        time_matches = list(_EXPLICIT_TIME.finditer(constraint_text))
+        if len(time_matches) == 2 and re.fullmatch(
+            r"\s+(?:is\s+available\s+)?or\s+",
+            constraint_text[time_matches[0].end():time_matches[1].start()], re.IGNORECASE,
+        ):
+            day_match = re.match(
+                r"\s+on\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)s?\b",
+                constraint_text[time_matches[1].end():], re.IGNORECASE,
+            )
+            if day_match:
+                day = day_match.group(1).lower()
+                first_time = next(iter(_mentioned_times(time_matches[0].group())))
+                second_time = next(iter(_mentioned_times(time_matches[1].group())))
+                if not any(
+                    isinstance(item, dict) and item.get("exact_time") == second_time
+                    and isinstance(item.get("weekdays"), list)
+                    and any(isinstance(value, str) and value.lower() == day for value in item["weekdays"])
+                    for item in alternatives
+                ):
+                    raise ValueError("Please clarify which time applies to which weekday.")
+                if not re.search(
+                    r"\b(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)s?\b",
+                    constraint_text[:time_matches[0].start()], re.IGNORECASE,
+                ) and not any(
+                    isinstance(item, dict) and item.get("exact_time") == first_time
+                    and "weekdays" not in item
+                    for item in alternatives
+                ):
+                    raise ValueError("Please clarify which time applies to which weekday.")
+        for index, match in enumerate(time_matches):
+            before = constraint_text[:match.start()]
+            after = constraint_text[match.end():]
+            value = next(iter(_mentioned_times(match.group())))
+            if re.match(r"\s+(?:onwards?|or later|and later)\b", after, re.IGNORECASE):
+                if not any(
+                    isinstance(item, dict) and item.get("earliest_time") == value
+                    and item.get("earliest_inclusive", True) is True
+                    for item in alternatives
+                ):
+                    raise ValueError("Please clarify the requested appointment time range.")
+            if re.search(r"\bbetween\s*$", before, re.IGNORECASE):
+                if index + 1 >= len(time_matches):
+                    raise ValueError("Please clarify the requested appointment time range.")
+                next_match = time_matches[index + 1]
+                if not re.fullmatch(r"\s+and\s+", constraint_text[match.end():next_match.start()], re.IGNORECASE):
+                    raise ValueError("Please clarify the requested appointment time range.")
+                end_value = next(iter(_mentioned_times(next_match.group())))
+                if not any(
+                    isinstance(item, dict)
+                    and item.get("earliest_time") == value and item.get("latest_time") == end_value
+                    for item in alternatives
+                ):
+                    raise ValueError("Please clarify the requested appointment time range.")
+        if re.search(r"\b(?:not|except|avoid)\s+\d", constraint_text, re.IGNORECASE):
+            raise ValueError("Please clarify the times that would work for you.")
+        return result
+
+    if re.search(
+        r"\b(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)s\b",
+        constraint_text, re.IGNORECASE,
+    ):
+        raise ValueError("Please clarify the requested appointment weekdays.")
+    period = _mentioned_time_of_day(user_message)
+    exact_time = _mentioned_exact_time(user_message)
+    if period is None and history and history[-1].get("role") == "assistant":
+        last_reply = str(history[-1].get("content", ""))
+        if re.search(r"\b(?:morning|afternoon|time of day)s?\b", last_reply, re.IGNORECASE) and re.search(
+            r"\beither(?:\s+one)?\s+(?:(?:is|would be)\s+)?(?:fine|okay|ok|works)\b",
+            user_message,
+            re.IGNORECASE,
+        ):
+            period = "any"
+    if (
+        period is None and exact_time is None and intent.get("exact_time") is None
+        and history and history[-1].get("role") == "assistant"
+    ):
+        for message in reversed(history[-8:]):
+            content = str(message.get("content", ""))
+            if message.get("role") == "assistant" and "?" not in content:
+                break
+            if message.get("role") == "user":
+                previous_period = _mentioned_time_of_day(content)
+                exact_time = _mentioned_exact_time(content)
+                if intent.get("time_of_day") is None:
+                    period = previous_period
+                if period is not None or exact_time is not None:
+                    break
+    if period is not None:
+        result["time_of_day"] = period
+        if exact_time is None:
+            result.pop("exact_time", None)
+    if exact_time is not None:
+        result["exact_time"] = exact_time
+        if period is None:
+            result.pop("time_of_day", None)
+    return result
 
 
 def format_unavailable_slot(slot_text: str, location: str, consultant: str | None) -> str:
@@ -51,6 +311,135 @@ def _configured_item(items: list[dict], requested_name: str, kind: str) -> dict:
     return matches[0]
 
 
+@dataclass(frozen=True)
+class _AvailabilityAlternative:
+    weekdays: frozenset[int] | None
+    start_date: date
+    end_date: date
+    period: str | None
+    exact_time: time | None
+    earliest_time: time | None
+    latest_time: time | None
+    earliest_inclusive: bool
+    latest_inclusive: bool
+
+    def matches(self, slot_date: date, slot_time: time) -> bool:
+        if not self.start_date <= slot_date <= self.end_date:
+            return False
+        if self.weekdays is not None and slot_date.weekday() not in self.weekdays:
+            return False
+        if self.period == "morning" and slot_time >= time(12):
+            return False
+        if self.period == "afternoon" and slot_time < time(12):
+            return False
+        if self.exact_time is not None and slot_time != self.exact_time:
+            return False
+        if self.earliest_time is not None and (
+            slot_time < self.earliest_time
+            or (slot_time == self.earliest_time and not self.earliest_inclusive)
+        ):
+            return False
+        if self.latest_time is not None and (
+            slot_time > self.latest_time
+            or (slot_time == self.latest_time and not self.latest_inclusive)
+        ):
+            return False
+        return True
+
+
+def _parse_time(value: object) -> time:
+    if not isinstance(value, str) or not re.fullmatch(r"\d{2}:\d{2}", value):
+        raise ValueError("Please specify a valid appointment time.")
+    try:
+        return datetime.strptime(value, "%H:%M").time()
+    except ValueError as exc:
+        raise ValueError("Please specify a valid appointment time.") from exc
+
+
+def _parse_alternatives(intent: dict, start_date: date, end_date: date) -> list[_AvailabilityAlternative]:
+    specified = "alternatives" in intent
+    raw = intent.get("alternatives") if specified else [{
+        key: intent[key] for key in ("time_of_day", "exact_time") if intent.get(key) is not None
+    }]
+    if specified and any(intent.get(key) is not None for key in ("time_of_day", "exact_time")):
+        raise ValueError("Please clarify how the appointment filters should be combined.")
+    if not isinstance(raw, list) or not raw or any(not isinstance(item, dict) for item in raw):
+        raise ValueError("Please clarify the requested appointment filters.")
+    allowed = {
+        "weekdays", "start_date", "end_date", "time_of_day", "exact_time",
+        "earliest_time", "latest_time", "earliest_inclusive", "latest_inclusive",
+    }
+    weekday_names = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+    alternatives = []
+    for item in raw:
+        if (specified and not item) or set(item) - allowed:
+            raise ValueError("Please clarify the requested appointment filters.")
+        days = item.get("weekdays")
+        if days is not None:
+            if (
+                not isinstance(days, list) or not days
+                or any(not isinstance(day, str) or day.lower() not in weekday_names for day in days)
+            ):
+                raise ValueError("Please specify valid weekdays for the appointment search.")
+            weekdays = frozenset(weekday_names.index(day.lower()) for day in days)
+        else:
+            weekdays = None
+        try:
+            branch_start = date.fromisoformat(item["start_date"]) if "start_date" in item else start_date
+            branch_end = date.fromisoformat(item["end_date"]) if "end_date" in item else end_date
+        except (ValueError, TypeError) as exc:
+            raise ValueError("Please specify valid dates for each appointment option.") from exc
+        if not start_date <= branch_start <= branch_end <= end_date:
+            raise ValueError("Please clarify the dates for each appointment option.")
+        period = item.get("time_of_day")
+        if period not in (None, "morning", "afternoon", "any"):
+            raise ValueError("Please specify morning or afternoon availability, or any time.")
+        period = None if period == "any" else period
+        exact = _parse_time(item["exact_time"]) if "exact_time" in item else None
+        earliest = _parse_time(item["earliest_time"]) if "earliest_time" in item else None
+        latest = _parse_time(item["latest_time"]) if "latest_time" in item else None
+        if exact is not None and (earliest is not None or latest is not None):
+            raise ValueError("Please clarify the requested appointment time range.")
+        if earliest is not None and latest is not None and earliest > latest:
+            raise ValueError("Please clarify the requested appointment time range.")
+        for boundary, value in (("earliest", earliest), ("latest", latest)):
+            inclusive = item.get(f"{boundary}_inclusive", True)
+            if not isinstance(inclusive, bool) or (f"{boundary}_inclusive" in item and value is None):
+                raise ValueError("Please clarify the requested appointment time range.")
+        if exact is not None and (
+            (period == "morning" and exact >= time(12))
+            or (period == "afternoon" and exact < time(12))
+        ):
+            raise ValueError("Please clarify the requested appointment time and time of day.")
+        alternatives.append(_AvailabilityAlternative(
+            weekdays, branch_start, branch_end, period, exact, earliest, latest,
+            item.get("earliest_inclusive", True), item.get("latest_inclusive", True),
+        ))
+    return alternatives
+
+
+def _describe_alternative(alternative: _AvailabilityAlternative, start_date: date, end_date: date) -> str:
+    parts = []
+    if alternative.weekdays is not None:
+        parts.append(", ".join(calendar.day_name[day] for day in sorted(alternative.weekdays)))
+    if alternative.start_date != start_date or alternative.end_date != end_date:
+        parts.append(
+            f"{alternative.start_date.strftime('%d %B %Y')} to "
+            f"{alternative.end_date.strftime('%d %B %Y')}"
+        )
+    if alternative.period:
+        parts.append(alternative.period)
+    if alternative.exact_time is not None:
+        parts.append(f"at {alternative.exact_time:%H:%M}")
+    if alternative.earliest_time is not None:
+        operator = "from" if alternative.earliest_inclusive else "after"
+        parts.append(f"{operator} {alternative.earliest_time:%H:%M}")
+    if alternative.latest_time is not None:
+        operator = "until" if alternative.latest_inclusive else "before"
+        parts.append(f"{operator} {alternative.latest_time:%H:%M}")
+    return " ".join(parts) or "any time"
+
+
 def check_availability_range(
     config: dict,
     intent: dict,
@@ -61,11 +450,27 @@ def check_availability_range(
     if not config.get("modules", {}).get("booking"):
         raise ValueError("Calendar booking is disabled.")
 
-    try:
-        start_date = date.fromisoformat(str(intent.get("start_date", "")).strip())
-        end_date = date.fromisoformat(str(intent.get("end_date", "")).strip())
-    except ValueError as exc:
-        raise ValueError("Please tell me the start and end dates you'd like me to check.") from exc
+    allowed_fields = {
+        "intent", "service", "location", "consultant", "start_date", "end_date",
+        "next_available", "limit", "alternatives", "time_of_day", "exact_time",
+    }
+    if set(intent) - allowed_fields:
+        raise ValueError("Please clarify the requested appointment filters.")
+    default_range = intent.get("next_available", False)
+    if not isinstance(default_range, bool):
+        raise ValueError("Please clarify the dates you'd like me to check.")
+    if default_range:
+        if intent.get("start_date") or intent.get("end_date"):
+            raise ValueError("Please clarify the dates you'd like me to check.")
+        timezone = pytz.timezone(config.get("client", {}).get("timezone", "UTC"))
+        start_date = datetime.now(timezone).date()
+        end_date = _add_months(start_date, MAX_AVAILABILITY_RANGE_MONTHS)
+    else:
+        try:
+            start_date = date.fromisoformat(str(intent.get("start_date", "")).strip())
+            end_date = date.fromisoformat(str(intent.get("end_date", "")).strip())
+        except ValueError as exc:
+            raise ValueError("Please tell me the start and end dates you'd like me to check.") from exc
     if end_date < start_date:
         raise ValueError("The end date must be on or after the start date.")
     if end_date > _add_months(start_date, MAX_AVAILABILITY_RANGE_MONTHS):
@@ -73,6 +478,17 @@ def check_availability_range(
             f"I can check up to {MAX_AVAILABILITY_RANGE_MONTHS} calendar months at a time. "
             "Please choose a shorter date range."
         )
+
+    alternatives = _parse_alternatives(intent, start_date, end_date)
+    limit = intent.get("limit", MAX_AVAILABILITY_RESULTS)
+    if type(limit) is not int or not 1 <= limit <= MAX_AVAILABILITY_RESULTS:
+        raise ValueError(f"Please request between 1 and {MAX_AVAILABILITY_RESULTS} appointment options.")
+    period = alternatives[0].period if "alternatives" not in intent else None
+    requested_time = alternatives[0].exact_time if "alternatives" not in intent else None
+    filter_text = ""
+    if "alternatives" in intent:
+        descriptions = [_describe_alternative(item, start_date, end_date) for item in alternatives]
+        filter_text = "\nMatching: " + " OR ".join(descriptions) + "."
 
     service_name = str(intent.get("service", "")).strip()
     if not service_name:
@@ -114,6 +530,8 @@ def check_availability_range(
             location=location.get("name", ""),
         )
         for slot in slots:
+            if not any(item.matches(slot.date, slot.start_time) for item in alternatives):
+                continue
             if consultant_name and consultant_slot_is_reserved(
                 consultant_name,
                 slot.date,
@@ -127,23 +545,26 @@ def check_availability_range(
     start_text = start_date.strftime("%A, %d %B %Y")
     end_text = end_date.strftime("%A, %d %B %Y")
     if not openings:
+        period_text = f" {period}" if period else ""
+        time_text = f" at {requested_time.strftime('%H:%M')}" if requested_time else ""
         return (
-            f"I couldn't find an available {service['name']} appointment from "
-            f"{start_text} to {end_text}. Would another date range work?"
+            f"I couldn't find an available{period_text} {service['name']} appointment{time_text} from "
+            f"{start_text} to {end_text}.{filter_text} Would another date range work?"
         )
 
     lines = []
-    for start, consultant_name, _slot in openings[:MAX_AVAILABILITY_RESULTS]:
+    for start, consultant_name, _slot in openings[:limit]:
         consultant_text = f" with {consultant_name}" if consultant_name else ""
         lines.append(
             f"- {start.strftime('%A, %d %B')} at {start.strftime('%H:%M')}"
             f"{consultant_text}"
         )
+    time_text = f" at {requested_time.strftime('%H:%M')}" if requested_time else ""
     response = (
-        f"These {service['name']} times are currently available from {start_text} "
-        f"to {end_text}:\n" + "\n".join(lines)
+        f"These {service['name']} {period + ' ' if period else ''}times{time_text} are currently available from {start_text} "
+        f"to {end_text}:{filter_text}\n" + "\n".join(lines)
     )
-    if len(openings) > MAX_AVAILABILITY_RESULTS:
+    if len(openings) > limit:
         response += "\nThere are more available times in this range if you'd like additional options."
     response += "\nThese times are not booked or reserved yet."
     return response

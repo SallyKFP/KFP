@@ -118,6 +118,20 @@ def test_extract_booking_intent_present():
     assert "Great" in visible
 
 
+def test_extract_booking_intent_with_nested_availability_alternatives():
+    response = (
+        'Checking. {"intent":"availability_range_check",'
+        '"alternatives":[{"exact_time":"10:00"},'
+        '{"weekdays":["tuesday"],"exact_time":"14:00"}]}'
+    )
+    intent, visible = extract_booking_intent(response)
+    assert intent["alternatives"] == [
+        {"exact_time": "10:00"},
+        {"weekdays": ["tuesday"], "exact_time": "14:00"},
+    ]
+    assert visible == "Checking."
+
+
 def test_extract_booking_intent_absent():
     response = "Hi, how can I help you?"
     intent, visible = extract_booking_intent(response)
@@ -1683,6 +1697,11 @@ def test_build_system_prompt_with_booking_and_no_configured_days():
     assert "Configured clinic appointment weekdays: No appointment days are configured." in prompt
     assert "not a date-range limit" in prompt
     assert '"intent": "availability_range_check"' in prompt
+    assert '"time_of_day": "<morning or afternoon, if requested>"' in prompt
+    assert '"exact_time": "<HH:MM, if requested>"' in prompt
+    assert '"weekdays":["tuesday"],"exact_time":"14:00"' in prompt
+    assert "the objects are OR alternatives" in prompt
+    assert "retain these preferences across follow-up answers unless they change them" in prompt
     assert "Do not ask for patient or parent names just to check availability." in prompt
     assert "Use ONLY these dates" not in prompt
 

@@ -1410,14 +1410,16 @@ def build_system_prompt(
             "- If the user says something vague like 'tomorrow', 'Wednesday' or 'next week', YOU resolve the actual date and propose a time.",
             "  Example: if today is Tuesday 03/31, 'tomorrow' = Wednesday 04/01. Reply: 'Tomorrow Wednesday 04/01 at 10:00. Does that work for you?'",
             "- Ask for all missing booking details together in one clear point-form list. When multiple consultants are configured, include the question 'Do you have a consultant preference, or no preference?' unless the patient has already answered it. Do not ask for details already present in the conversation.",
-            "- For a general live-availability enquiry over a date or date range, including while considering a reschedule, ask only for missing service, date range, or location details. Reuse the service and consultant from the appointment being discussed when clear. Do not ask for patient or parent names just to check availability. When these are known, say you are checking and append exactly one availability_range_check intent with ISO dates inclusive. A request for a week beginning on a date means that date through the following six days. Include consultant only when the patient specifically requests one; otherwise check all configured consultant calendars. The app searches up to three calendar months and reports actual calendar openings; do not infer availability from clinic weekdays.",
+            "- For a general live-availability enquiry, including while considering a reschedule, ask only for missing service, date range, or location details. Reuse the service and consultant from the appointment being discussed when clear. Do not ask for patient or parent names just to check availability. When these are known, say you are checking and append exactly one availability_range_check intent with ISO dates inclusive. A request for a week beginning on a date means that date through the following six days. If the patient asks for the next available appointments without specifying dates, omit start_date and end_date and set next_available to true; the app searches the next three calendar months. For a simple exact requested appointment time include exact_time in 24-hour HH:MM format. If the patient requests mornings or afternoons, include time_of_day as 'morning' or 'afternoon'; retain these preferences across follow-up answers unless they change them. For either period or no time preference, omit time_of_day. Include consultant only when the patient specifically requests one; otherwise check all configured consultant calendars. The app searches up to three calendar months and reports actual calendar openings; do not infer availability from clinic weekdays.",
             (
                 '{"intent": "availability_range_check", "service": "<EXACT configured service>", '
                 '"start_date": "<YYYY-MM-DD>", "end_date": "<YYYY-MM-DD>", '
-                '"location": "<configured location>"'
+                '"location": "<configured location>", "time_of_day": "<morning or afternoon, if requested>", '
+                '"exact_time": "<HH:MM, if requested>"'
                 + consultant_json_field
                 + "}"
             ),
+            "- For combined preferences, omit top-level time_of_day and exact_time and instead include alternatives: a non-empty array of objects. Each object ANDs its fields; the objects are OR alternatives. Fields: weekdays (array of full lowercase weekday names), start_date and end_date (inclusive ISO dates within the overall range, optional), time_of_day ('morning' or 'afternoon'), exact_time (HH:MM), earliest_time and latest_time (HH:MM), earliest_inclusive and latest_inclusive (booleans). Omit absent fields. Do not combine exact_time with time bounds. 'From 14:00' includes 14:00; 'after 14:00' excludes it. 'Until 14:00' includes 14:00; 'before 14:00' excludes it. Set the inclusive booleans explicitly. Morning is before 12:00; afternoon starts at 12:00. For '10am on any day or 2pm on Tuesdays', use alternatives: [{\"exact_time\":\"10:00\"},{\"weekdays\":[\"tuesday\"],\"exact_time\":\"14:00\"}]. Do not apply Tuesday to both alternatives. Set limit to the number of appointment options requested. The maximum is 10; if more are requested, ask the patient to request at most 10 rather than silently reducing it. Keep all criteria across follow-up questions unless the patient changes them. If a preference cannot be represented or its grouping is unclear, ask the patient to clarify; never drop it or claim a broader search matches it.",
             "- Internally validate the requested appointment time. Do not mention appointment duration or start-time increments to the patient. If a requested time cannot be arranged, ask for another preferred date and time without explaining the internal time rule.",
             "- Once all required booking details are known, emit a booking_draft JSON with all fields below. The application displays the summary and requests CONFIRM; do not generate your own summary or claim the appointment is booked. Emit a new draft when details change. Never emit a draft in response to CONFIRM.",
             "- Do not judge whether a date of birth is in the future or ask the patient to recheck it on that basis. Include the supplied birth date in the booking draft; the application checks it against the clinic's local date. If the date is ambiguous, ask for clarification without making a validity claim.",
@@ -1523,21 +1525,22 @@ def extract_intent(response: str) -> tuple[dict | None, str]:
     Look for an intent JSON block or an explicit staff-assistance promise.
     Returns (intent_dict, visible_text) — strips the JSON from user-visible text.
     """
-    pattern = re.compile(r'\{[^{}]*"intent"\s*:\s*"[^"]*"[^{}]*\}', re.DOTALL)
-    match = pattern.search(response)
-    if not match:
-        if has_admin_handover_promise(response):
-            return {"intent": "handover", "reason": "admin"}, response
-        return None, response
-    try:
-        intent = json.loads(match.group())
-    except json.JSONDecodeError:
-        return None, response
-    visible = response[:match.start()].strip()
-    # Remove any trailing markdown code fences that Claude might add
-    visible = re.sub(r'```\s*json\s*$', '', visible, flags=re.MULTILINE).strip()
-    visible = re.sub(r'```\s*$', '', visible, flags=re.MULTILINE).strip()
-    return intent, visible
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r"\{", response):
+        try:
+            intent, _ = decoder.raw_decode(response, match.start())
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(intent, dict) or not isinstance(intent.get("intent"), str):
+            continue
+        visible = response[:match.start()].strip()
+        # Remove any trailing markdown code fences that Claude might add
+        visible = re.sub(r'```\s*json\s*$', '', visible, flags=re.MULTILINE).strip()
+        visible = re.sub(r'```\s*$', '', visible, flags=re.MULTILINE).strip()
+        return intent, visible
+    if has_admin_handover_promise(response):
+        return {"intent": "handover", "reason": "admin"}, response
+    return None, response
 
 
 # Keep backward compatibility

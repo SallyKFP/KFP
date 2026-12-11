@@ -836,6 +836,75 @@ async def test_telegram_availability_range_intent_returns_calendar_results(monke
     )
 
 
+@pytest.mark.asyncio
+async def test_telegram_availability_preserves_morning_after_service_question(monkeypatch):
+    history = MagicMock()
+    history.get.return_value = [
+        {"role": "user", "content": "Any availability in the mornings next week?"},
+        {"role": "assistant", "content": "Which service would you like?"},
+    ]
+    monkeypatch.setattr(
+        "core.telegram.get_ai_response",
+        lambda *_args, **_kwargs: (
+            '{"intent": "availability_range_check", "service": "Initial evaluation", '
+            '"start_date": "2026-12-14", "end_date": "2026-12-20"}'
+        ),
+    )
+    range_check = MagicMock(return_value="Available.")
+    monkeypatch.setattr("core.telegram.check_availability_range", range_check)
+    monkeypatch.setattr("core.telegram._reply_to_message", AsyncMock())
+
+    await _handle_update(
+        {"message": {
+            "from": {"id": 123},
+            "chat": {"id": 123, "type": "private"},
+            "text": "Initial evaluation",
+        }},
+        client=None,
+        token="",
+        allowed_user_ids={123},
+        history=history,
+        config={"modules": {"booking": True}},
+        knowledge="",
+    )
+
+    assert range_check.call_args.args[1]["time_of_day"] == "morning"
+
+
+@pytest.mark.asyncio
+async def test_telegram_combined_availability_passes_nested_filters(monkeypatch):
+    history = MagicMock()
+    history.get.return_value = []
+    monkeypatch.setattr(
+        "core.telegram.get_ai_response",
+        lambda *_args, **_kwargs: (
+            '{"intent":"availability_range_check","service":"Initial evaluation",'
+            '"start_date":"2027-01-04","end_date":"2027-01-10",'
+            '"alternatives":[{"exact_time":"10:00"},'
+            '{"weekdays":["tuesday"],"exact_time":"14:00"}]}'
+        ),
+    )
+    range_check = MagicMock(return_value="Available.")
+    monkeypatch.setattr("core.telegram.check_availability_range", range_check)
+    reply = AsyncMock()
+    monkeypatch.setattr("core.telegram._reply_to_message", reply)
+    await _handle_update(
+        {"message": {
+            "from": {"id": 123}, "chat": {"id": 123, "type": "private"},
+            "text": "Next five appointments at 10am or 2pm on Tuesdays",
+        }},
+        client=None, token="", allowed_user_ids={123}, history=history,
+        config={"modules": {"booking": True}}, knowledge="",
+    )
+    intent = range_check.call_args.args[1]
+    assert intent["limit"] == 5
+    assert intent["alternatives"] == [
+        {"exact_time": "10:00"},
+        {"weekdays": ["tuesday"], "exact_time": "14:00"},
+    ]
+    reply.assert_awaited_once_with(None, "", 123, "Available.")
+
+
 def test_next_telegram_appointment_selects_earliest_across_consultant_calendars(
     monkeypatch,
 ):
