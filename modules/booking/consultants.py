@@ -66,8 +66,8 @@ def allocate_consultant(available_consultants: list[dict]) -> dict | None:
         return available_consultants[0]
 
     weights = [
-        70 if "serena" in consultant["name"].casefold()
-        else 30 if "sarah" in consultant["name"].casefold()
+        99 if "serena" in consultant["name"].casefold()
+        else 1 if "sarah" in consultant["name"].casefold()
         else 1
         for consultant in available_consultants
     ]

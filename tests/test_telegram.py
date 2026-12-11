@@ -1515,7 +1515,7 @@ def test_telegram_availability_allocates_available_consultant_without_preference
     telegram._pending_consultant_assignments.pop(assignment_key)
 
 
-def test_allocate_consultant_uses_serena_70_sarah_30_when_both_are_available(monkeypatch):
+def test_allocate_consultant_uses_serena_99_sarah_1_when_both_are_available(monkeypatch):
     available = [
         {"name": "Consultant Sarah", "calendar_id": "sarah@calendar"},
         {"name": "Consultant Serena", "calendar_id": "serena@calendar"},
@@ -1526,7 +1526,7 @@ def test_allocate_consultant_uses_serena_70_sarah_30_when_both_are_available(mon
     assigned = allocate_consultant(available)
 
     assert assigned is available[1]
-    choices.assert_called_once_with(available, weights=[30, 70], k=1)
+    choices.assert_called_once_with(available, weights=[1, 99], k=1)
 
 
 def test_telegram_availability_rejects_reserved_consultant_slot_before_calendar_check(
