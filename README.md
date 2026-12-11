@@ -237,6 +237,33 @@ booking:
 
 `client.opening_hours` is used to answer time-sensitive questions about booking right now. Keep it aligned with the opening hours in `knowledge/client.txt`; this reports regular hours only and does not confirm appointment availability.
 
+### Unanswered WhatsApp enquiries
+
+`modules.conversation_followups` enables one neutral text follow-up approximately
+eight hours after Sally replies to an unanswered general-information enquiry.
+It can be sent overnight. The local rules look for questions about topics such
+as services, fees, consultants and opening hours; they are conservative and
+may miss differently worded enquiries. This is separate from appointment
+reminders. Sally does not schedule one for an existing upcoming appointment,
+an attendance-reminder flow, or a staff handover. If an appointment exists
+when the follow-up is due, it is skipped. Calendar access is required to make
+these checks; unavailable calendars result in a logged failure rather than a
+message.
+
+A patient reply or staff takeover recorded before the final send check, or
+switching Sally off, cancels the pending follow-up. A reply arriving at the
+same time as a send can still race with that check. Before sending, the app
+verifies that the WhatsApp service window
+from the patient's last message is still open, with a five-minute safety
+margin. It skips follow-ups if the provider timestamp is missing or invalid,
+or if the window has expired; it never falls back to a template. A patient
+message or staff takeover that never reaches the app cannot cancel a follow-up.
+Pending follow-ups are stored in the dashboard PostgreSQL database and survive
+restarts. An uncertain or failed send is logged and not automatically retried,
+to avoid duplicate messages. History is still subject to the retention limits
+below. The clinic must ensure the recipient has provided any WhatsApp messaging
+consent required by the applicable policy.
+
 After creating a booking, the confirmation includes the cancellation policy and
 the accompanying-adult and punctuality guidance from `knowledge/client.txt`.
 This confirms the booking, not attendance.

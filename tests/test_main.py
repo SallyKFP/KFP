@@ -733,6 +733,9 @@ class HandoverFakeStore:
         if event and event["status"] in ("pending", "gap"):
             event["status"] = "saved"
 
+    def record_followup_patient_message(self, phone, message_id, patient_at):
+        pass
+
     def register_contact(self, channel, phone, label=None):
         return self.enabled.setdefault(phone, True) and self.global_enabled and not self.list_handover_gaps(phone)
 

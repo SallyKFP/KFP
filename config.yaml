@@ -13,6 +13,7 @@ modules:
   booking: true
   payments: false
   reminders: true
+  conversation_followups: true
 
 booking:
   consultants:

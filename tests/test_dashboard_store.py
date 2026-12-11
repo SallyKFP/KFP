@@ -149,6 +149,7 @@ def test_handover_echo_records_pause_and_pending_in_one_transaction(mocker):
     conn.execute.side_effect = [
         mocker.Mock(rowcount=1),
         mocker.Mock(),
+        mocker.Mock(),
         mocker.Mock(fetchone=mocker.Mock(return_value=(1,))),
         mocker.Mock(),
         mocker.Mock(fetchone=mocker.Mock(return_value=("6591234567", "staff"))),
@@ -160,7 +161,7 @@ def test_handover_echo_records_pause_and_pending_in_one_transaction(mocker):
     statements = [call.args[0] for call in conn.execute.call_args_list]
     assert "dashboard_processed_echoes" in statements[0]
     assert "dashboard_contacts" in statements[1]
-    assert "dashboard_handover_events" in statements[3]
+    assert "dashboard_handover_events" in statements[4]
     context.__exit__.assert_called_once_with(None, None, None)
 
 

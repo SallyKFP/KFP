@@ -4,6 +4,7 @@ Switch state and processed human-message identifiers are stored.
 No message content is kept.
 """
 
+import logging
 import re
 from collections.abc import Callable
 
@@ -11,6 +12,7 @@ import psycopg
 from psycopg.rows import dict_row
 
 CHANNELS = ("whatsapp", "telegram")
+logger = logging.getLogger(__name__)
 DEFAULT_COUNTRY_CODE = "65"
 INDONESIA_COUNTRY_CODE = "62"
 
@@ -118,6 +120,24 @@ class DashboardStore:
                 "CREATE INDEX IF NOT EXISTS dashboard_handover_events_contact_status "
                 "ON dashboard_handover_events (contact_id, status)"
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS dashboard_conversation_followups (
+                    contact_id TEXT PRIMARY KEY,
+                    message_id TEXT NOT NULL,
+                    patient_at BIGINT,
+                    due_at BIGINT,
+                    claimed_at BIGINT,
+                    status TEXT NOT NULL CHECK (
+                        status IN ('waiting', 'pending', 'claimed', 'sent', 'skipped', 'failed', 'cancelled')
+                    )
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS dashboard_conversation_followups_due "
+                "ON dashboard_conversation_followups (status, due_at)"
+            )
 
     def register_contact(
         self, channel: str, contact_id: str, contact_label: str | None = None
@@ -195,6 +215,11 @@ class DashboardStore:
                 "ON CONFLICT (id) DO UPDATE SET bot_enabled = EXCLUDED.bot_enabled",
                 (bool(enabled),),
             )
+            if not enabled:
+                conn.execute(
+                    "UPDATE dashboard_conversation_followups SET status = 'cancelled' "
+                    "WHERE status IN ('waiting', 'pending', 'claimed')"
+                )
 
     def get_new_contacts_enabled(self) -> bool:
         with psycopg.connect(self._database_url) as conn:
@@ -273,6 +298,8 @@ class DashboardStore:
                 "WHERE channel = %s AND contact_id = %s",
                 (bool(enabled), bool(enabled), channel, contact_id),
             )
+            if channel == "whatsapp" and not enabled:
+                self._cancel_conversation_followup(conn, contact_id)
             return cursor.rowcount > 0
 
     def pause_for_handover(self, channel: str, contact_id: str, reason: str) -> None:
@@ -286,6 +313,8 @@ class DashboardStore:
                 "handover_reason = EXCLUDED.handover_reason, updated_at = CURRENT_TIMESTAMP",
                 (channel, contact_id, reason),
             )
+            if channel == "whatsapp":
+                self._cancel_conversation_followup(conn, contact_id)
 
     def pause_for_whatsapp_echo(self, contact_id: str, message_id: str) -> bool:
         """Pause the recipient once per human message, even if its webhook is retried."""
@@ -341,6 +370,7 @@ class DashboardStore:
                         "DO UPDATE SET bot_enabled = FALSE, updated_at = CURRENT_TIMESTAMP",
                         (contact_id,),
                     )
+                    self._cancel_conversation_followup(conn, contact_id)
             contact = conn.execute(
                 "SELECT 1 FROM dashboard_contacts WHERE channel = 'whatsapp' "
                 "AND contact_id = %s FOR UPDATE", (contact_id,),
@@ -461,6 +491,104 @@ class DashboardStore:
                 "whatsapp_profile_name, bot_enabled, handover_reason "
                 "FROM dashboard_contacts ORDER BY bot_enabled, updated_at DESC, contact_id"
             ).fetchall()
+
+    @staticmethod
+    def _cancel_conversation_followup(conn, contact_id: str) -> None:
+        conn.execute(
+            "UPDATE dashboard_conversation_followups SET status = 'cancelled' "
+            "WHERE contact_id = %s AND status IN ('waiting', 'pending', 'claimed')",
+            (contact_id,),
+        )
+
+    def record_followup_patient_message(
+        self, contact_id: str, message_id: str, patient_at: int | None
+    ) -> None:
+        contact_id = _validate("whatsapp", contact_id)
+        if not message_id:
+            raise ValueError("A message ID is required.")
+        with psycopg.connect(self._database_url) as conn:
+            conn.execute(
+                "INSERT INTO dashboard_conversation_followups "
+                "(contact_id, message_id, patient_at, status) VALUES (%s, %s, %s, 'waiting') "
+                "ON CONFLICT (contact_id) DO UPDATE SET message_id = EXCLUDED.message_id, "
+                "patient_at = EXCLUDED.patient_at, due_at = NULL, claimed_at = NULL, "
+                "status = 'waiting' "
+                "WHERE dashboard_conversation_followups.message_id <> EXCLUDED.message_id",
+                (contact_id, message_id, patient_at),
+            )
+
+    def schedule_conversation_followup(self, contact_id: str, message_id: str, due_at: int) -> bool:
+        contact_id = _validate("whatsapp", contact_id)
+        with psycopg.connect(self._database_url) as conn:
+            cursor = conn.execute(
+                "UPDATE dashboard_conversation_followups f SET status = 'pending', due_at = %s "
+                "WHERE f.contact_id = %s AND f.message_id = %s AND f.status = 'waiting' "
+                "AND f.patient_at IS NOT NULL AND EXISTS ("
+                "SELECT 1 FROM dashboard_contacts c CROSS JOIN dashboard_settings s "
+                "WHERE c.channel = 'whatsapp' AND c.contact_id = f.contact_id "
+                "AND c.bot_enabled AND s.bot_enabled) "
+                "AND NOT EXISTS (SELECT 1 FROM dashboard_handover_events h "
+                "WHERE h.contact_id = f.contact_id AND h.status IN ('pending', 'gap'))",
+                (due_at, contact_id, message_id),
+            )
+            return cursor.rowcount > 0
+
+    def claim_conversation_followup(self, now: int, window_seconds: int) -> tuple[str, str] | None:
+        with psycopg.connect(self._database_url) as conn:
+            conn.execute(
+                "UPDATE dashboard_conversation_followups SET status = 'skipped' "
+                "WHERE status = 'pending' AND patient_at <= %s", (now - window_seconds,),
+            )
+            stale = conn.execute(
+                "UPDATE dashboard_conversation_followups SET status = 'failed' "
+                "WHERE status = 'claimed' AND claimed_at < %s", (now - 300,),
+            )
+            if stale.rowcount:
+                logger.error("Conversation follow-up abandoned after process interruption")
+            row = conn.execute(
+                "WITH next_followup AS ("
+                "SELECT f.contact_id FROM dashboard_conversation_followups f "
+                "JOIN dashboard_contacts c ON c.channel = 'whatsapp' AND c.contact_id = f.contact_id "
+                "CROSS JOIN dashboard_settings s "
+                "WHERE f.status = 'pending' AND f.due_at <= %s AND f.patient_at > %s "
+                "AND f.patient_at <= %s AND c.bot_enabled AND s.bot_enabled "
+                "AND NOT EXISTS (SELECT 1 FROM dashboard_handover_events h "
+                "WHERE h.contact_id = f.contact_id AND h.status IN ('pending', 'gap')) "
+                "ORDER BY f.due_at LIMIT 1 FOR UPDATE OF f SKIP LOCKED"
+                ") UPDATE dashboard_conversation_followups f "
+                "SET status = 'claimed', claimed_at = %s FROM next_followup n "
+                "WHERE f.contact_id = n.contact_id RETURNING f.contact_id, f.message_id",
+                (now, now - window_seconds, now, now),
+            ).fetchone()
+            return (row[0], row[1]) if row else None
+
+    def conversation_followup_is_sendable(
+        self, contact_id: str, message_id: str, now: int, window_seconds: int
+    ) -> bool:
+        contact_id = _validate("whatsapp", contact_id)
+        with psycopg.connect(self._database_url) as conn:
+            row = conn.execute(
+                "SELECT 1 FROM dashboard_conversation_followups f "
+                "JOIN dashboard_contacts c ON c.channel = 'whatsapp' AND c.contact_id = f.contact_id "
+                "CROSS JOIN dashboard_settings s "
+                "WHERE f.contact_id = %s AND f.message_id = %s AND f.status = 'claimed' "
+                "AND f.patient_at > %s AND f.patient_at <= %s AND c.bot_enabled AND s.bot_enabled "
+                "AND NOT EXISTS (SELECT 1 FROM dashboard_handover_events h "
+                "WHERE h.contact_id = f.contact_id AND h.status IN ('pending', 'gap'))",
+                (contact_id, message_id, now - window_seconds, now),
+            ).fetchone()
+            return bool(row)
+
+    def finish_conversation_followup(self, contact_id: str, message_id: str, status: str) -> None:
+        contact_id = _validate("whatsapp", contact_id)
+        if status not in {"sent", "skipped", "failed"}:
+            raise ValueError("Invalid follow-up status.")
+        with psycopg.connect(self._database_url) as conn:
+            conn.execute(
+                "UPDATE dashboard_conversation_followups SET status = %s "
+                "WHERE contact_id = %s AND message_id = %s AND status = 'claimed'",
+                (status, contact_id, message_id),
+            )
 
 
 def _clean_label(label: str | None) -> str | None:

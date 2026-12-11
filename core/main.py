@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import secrets
+import time
 from contextlib import asynccontextmanager
 from datetime import date, datetime, time as dt_time, timedelta
 from pathlib import Path
@@ -53,6 +54,12 @@ from core.confirmation import (
     is_short_acknowledgement,
 )
 from core.history import MessageRevoked, get_history
+from core.followups import (
+    FOLLOWUP_DELAY_SECONDS,
+    is_general_enquiry,
+    patient_message_timestamp,
+    send_due_followups,
+)
 from core.privacy import PRIVACY_UNAVAILABLE, PrivacyError, remember_calendar_events, warm_privacy
 from core.patient_dates import validate_patient_dob
 from core.pending_booking import (
@@ -708,6 +715,7 @@ def _find_location(location_name: str) -> dict | None:
 async def lifespan(app: FastAPI):
     reminder_task = None
     attendance_task = None
+    followup_task = None
     global _dashboard_store
     _dashboard_store = None
     await asyncio.to_thread(warm_privacy, CONFIG, KNOWLEDGE)
@@ -716,6 +724,11 @@ async def lifespan(app: FastAPI):
     if database_url:
         _dashboard_store = DashboardStore(database_url)
         await asyncio.to_thread(_dashboard_store.initialize)
+    if CONFIG.get("modules", {}).get("conversation_followups"):
+        if _dashboard_store is None:
+            logger.error("Conversation follow-ups unavailable: dashboard database is not configured")
+        else:
+            followup_task = asyncio.create_task(_run_conversation_followups())
     if CONFIG.get("modules", {}).get("reminders"):
         try:
             calendars = _get_calendar_clients()
@@ -747,6 +760,12 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        if followup_task:
+            followup_task.cancel()
+            try:
+                await followup_task
+            except asyncio.CancelledError:
+                pass
         if attendance_task:
             attendance_task.cancel()
             try:
@@ -774,6 +793,49 @@ async def _sally_should_reply(phone: str, contact_label: str | None = None) -> b
     except Exception:
         logger.error('Could not read dashboard switches; message not processed')
         raise HTTPException(status_code=503, detail="Dashboard storage is unavailable.")
+
+
+async def _run_conversation_followups() -> None:
+    while True:
+        try:
+            if _dashboard_store is not None:
+                await send_due_followups(
+                    _dashboard_store, WA, HISTORY, _get_calendar_clients,
+                    _find_upcoming_events_by_phone,
+                )
+        except Exception:
+            logger.error("Conversation follow-up scheduler failed")
+        await asyncio.sleep(60)
+
+
+async def _schedule_general_enquiry_followup(
+    phone: str, message_id: str | None, user_text: str, patient_at: int | None
+) -> None:
+    if (not CONFIG.get("modules", {}).get("conversation_followups")
+            or _dashboard_store is None or not message_id or patient_at is None
+            or not is_general_enquiry(user_text)):
+        return
+    try:
+        history = await asyncio.to_thread(HISTORY.get, phone)
+        if not history or history[-1].get("role") != "assistant":
+            return
+        last_reply = str(history[-1].get("content", ""))
+        if (last_reply in {PRIVACY_UNAVAILABLE, HANDOVER_PAUSE_FAILURE_REPLY}
+                or re.search(r"\b(?:appointment (?:is )?(?:confirmed|booked)|"
+                             r"attendance (?:is )?confirmed)\b", last_reply, re.IGNORECASE)):
+            return
+        calendars = await asyncio.to_thread(_get_calendar_clients)
+        if not calendars:
+            logger.error("Conversation follow-up skipped: calendars unavailable")
+            return
+        if await asyncio.to_thread(_find_upcoming_events_by_phone, phone):
+            return
+        await asyncio.to_thread(
+            _dashboard_store.schedule_conversation_followup,
+            phone, message_id, int(time.time()) + FOLLOWUP_DELAY_SECONDS,
+        )
+    except Exception:
+        logger.error("Could not schedule conversation follow-up")
 
 
 async def _save_confirmed_contact_label(
@@ -1592,6 +1654,7 @@ async def _receive_whatsapp_message(change: dict, message: dict) -> None:
         raise HTTPException(status_code=400, detail="Invalid WhatsApp sender.")
     msg_type = message.get("type")
     message_id = message.get("id")
+    patient_at = patient_message_timestamp(message.get("timestamp"))
     if _dashboard_store is not None and isinstance(message_id, str) and message_id:
         try:
             tracked = await asyncio.to_thread(
@@ -1603,6 +1666,19 @@ async def _receive_whatsapp_message(change: dict, message: dict) -> None:
         if tracked:
             await _capture_whatsapp_handover(phone, message, "patient")
             return
+    if CONFIG.get("modules", {}).get("conversation_followups") and _dashboard_store is not None:
+        followup_id = (
+            message_id if isinstance(message_id, str) and message_id.strip()
+            else "missing:" + secrets.token_urlsafe(16)
+        )
+        try:
+            await asyncio.to_thread(
+                _dashboard_store.record_followup_patient_message,
+                phone, followup_id, patient_at,
+            )
+        except Exception:
+            logger.error("Could not record conversation follow-up activity")
+            raise HTTPException(status_code=503, detail="Could not record message activity.")
     contact_label = None
     for contact in change.get("contacts", []):
         if contact.get("wa_id") == phone:
@@ -1658,6 +1734,7 @@ async def _receive_whatsapp_message(change: dict, message: dict) -> None:
 
     try:
         await _process_message(phone, user_text, message_id=message_id)
+        await _schedule_general_enquiry_followup(phone, message_id, user_text, patient_at)
     except MessageRevoked:
         return
     except PrivacyError:
