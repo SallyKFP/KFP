@@ -120,6 +120,29 @@ def _consultant_assignment_key(phone: str, intent: dict) -> tuple[str, str, str,
     values = tuple(str(intent.get(k, "")).strip() for k in ("service", "date", "time", "location"))
     return (phone, *values) if all(values) else None
 
+_PERSON_REFERENCE = re.compile(r"<PII_PERSON_[0-9a-f]{32}>")
+_DOB_REFERENCE = re.compile(r"<PII_DOB_[0-9a-f]{32}>")
+_BOOKING_DETAILS_REQUIRED = (
+    "Before I check appointment times, please provide:\n"
+    "- The service you would like to book\n"
+    "- The patient's full name and date of birth\n"
+    "- Your full name as the parent or guardian\n"
+    "- Whether the patient resides in Singapore\n"
+    "- The referring person's name, or confirm that there is no referral"
+)
+
+
+def _booking_details_provided(history: list[dict], sanitized_user_message) -> bool:
+    """True once this conversation holds two names (patient, parent) and a date of birth.
+
+    Works on privacy references only, so no patient data is read here.
+    """
+    text = "\n".join(str(message.get("content", "")) for message in history)
+    text += "\n" + str(sanitized_user_message or "")
+    return len(set(_PERSON_REFERENCE.findall(text))) >= 2 and bool(_DOB_REFERENCE.search(text))
+
+
+
 CONFIG = load_config()
 KNOWLEDGE = load_knowledge()
 HISTORY = get_history(config=CONFIG, knowledge=KNOWLEDGE)
@@ -2122,6 +2145,18 @@ async def _process_message(phone: str, user_text: str, *, message_id: str | None
             raise
         if assignment_key is not None and PENDING_BOOKINGS.get(key) is not None:
             _pending_consultant_assignments.pop(assignment_key, None)
+        return
+
+    if (
+        intent
+        and intent.get("intent") in {"availability_check", "availability_range_check"}
+        and not returning_patient_context
+        and not _get_pending_modification(phone)
+        and not _booking_details_provided(history, sanitized_user_message)
+    ):
+        # No calendar check until the basic booking details have been given.
+        HISTORY.add(phone, "assistant", _BOOKING_DETAILS_REQUIRED)
+        await WA.send_text(phone, _BOOKING_DETAILS_REQUIRED)
         return
 
     if intent and intent.get("intent") == "availability_check":

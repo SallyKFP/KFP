@@ -1820,7 +1820,7 @@ def test_build_system_prompt_with_booking_and_no_configured_days():
     assert '"weekdays":["tuesday"],"exact_time":"14:00"' in prompt
     assert "the objects are OR alternatives" in prompt
     assert "retain these preferences across follow-up answers unless they change them" in prompt
-    assert "Do not ask for patient or parent names just to check availability." in prompt
+    assert "do not list or suggest times until all of these have been provided" in prompt
     assert "Use ONLY these dates" not in prompt
 
 
