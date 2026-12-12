@@ -88,6 +88,115 @@ def test_complex_response_retry_uses_the_same_model(monkeypatch):
     assert calls[0]["max_tokens"] < calls[1]["max_tokens"]
 
 
+@pytest.mark.parametrize(
+    "answers, expected_intent, expected_text",
+    [
+        (
+            [
+                "How about Monday at 10:00 AM? I'll check availability once you confirm.",
+                '{"intent":"availability_range_check","service":"Initial evaluation",'
+                '"start_date":"2026-12-14","end_date":"2026-12-14"}',
+            ],
+            "availability_range_check",
+            None,
+        ),
+        (
+            ["Which service would you like?"],
+            None,
+            "Which service would you like?",
+        ),
+        (
+            ["Which service would you like? How about Monday at 10:00 AM?"],
+            None,
+            "Which service would you like?",
+        ),
+        (
+            ["What date would you prefer?"],
+            None,
+            "What date or date range would you prefer?",
+        ),
+        (
+            [
+                'How about Monday at 10:00? {"intent":"availability_check",'
+                '"service":"Initial evaluation","date":"2026-12-14","time":"10:00"}',
+                "Which service would you like?",
+            ],
+            None,
+            "Which service would you like?",
+        ),
+        (
+            [
+                "How about Monday at 10:00 AM?",
+                "Would Monday at 11:00 AM work?",
+            ],
+            None,
+            "I couldn't check availability yet.",
+        ),
+        (
+            [
+                "How about an appointment on Monday at 10?",
+                "Would an appointment at ten work?",
+            ],
+            None,
+            "I couldn't check availability yet.",
+        ),
+    ],
+)
+def test_appointment_suggestions_require_a_calendar_search_or_clarification(
+    monkeypatch, answers, expected_intent, expected_text,
+):
+    calls = []
+
+    class FakeMessages:
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            return SimpleNamespace(
+                content=[SimpleNamespace(type="text", text=answers[len(calls) - 1])],
+                stop_reason="end_turn",
+            )
+
+    monkeypatch.setattr(
+        "core.ai.prepare_request",
+        lambda system, messages, **kwargs: SimpleNamespace(
+            system=system, messages=messages, restore=lambda text: text,
+        ),
+    )
+    monkeypatch.setattr("core.ai.get_client", lambda: SimpleNamespace(messages=FakeMessages()))
+    history = [
+        {"role": "user", "content": "I want an appointment next Monday."},
+        {"role": "assistant", "content": "What time would you prefer?"},
+    ]
+
+    answer = get_ai_response(
+        "Why don't u suggest?", history,
+        {"client": {"name": "Test"}, "modules": {"booking": True}}, "",
+        whatsapp_phone="6591234567",
+    )
+
+    intent, _ = extract_booking_intent(answer)
+    assert (intent.get("intent") if intent else None) == expected_intent
+    if expected_text:
+        assert expected_text in answer
+    assert "10:00 AM" not in answer
+    assert "11:00 AM" not in answer
+    assert len(calls) == len(answers)
+
+
+@pytest.mark.parametrize(
+    "message, expected",
+    [
+        ("Any other time on Monday?", True),
+        ("Do you have any suggestions?", True),
+        ("Can you recommend a consultant?", False),
+    ],
+)
+def test_suggestion_request_recognition_keeps_consultant_questions_separate(message, expected):
+    from core.ai import _is_appointment_suggestion_request
+
+    history = [{"role": "assistant", "content": "What time would you prefer for the appointment?"}]
+    assert _is_appointment_suggestion_request(message, history) is expected
+
+
 def test_compound_request_does_not_stop_at_a_single_faq_answer(monkeypatch):
     calls = []
 
@@ -1438,7 +1547,18 @@ def test_booking_confirmation_reports_missing_preparation_guidance(caplog):
     assert "Appointment preparation guidance is unavailable" in caplog.text
 
 
+def test_booking_confirmation_includes_configured_policy():
+    from config.loader import load_config
+    from core.ai import booking_confirmation_guidance, load_knowledge
+
+    config = load_config()
+    guidance = booking_confirmation_guidance(config, load_knowledge())
+
+    assert config["booking"]["cancellation_policy"] in guidance
+
+
 def test_knowledge_includes_clinical_and_saturday_response_examples():
+    from config.loader import load_config
     from core.ai import load_knowledge
 
     knowledge = load_knowledge()
@@ -1462,9 +1582,7 @@ def test_knowledge_includes_clinical_and_saturday_response_examples():
     assert "An initial evaluation must be booked on a weekday" in knowledge
     assert "Saturday appointments are not available to first-time patients" in knowledge
     assert "Saturday appointments are only for follow-up patients who have completed an initial evaluation" in knowledge
-    assert "cancellations/reschedulements are allowed more than 36 hours before the appointment." in knowledge
-    assert "a patient-requested cancellation incurs a charge equivalent to 100%" in knowledge
-    assert "a cancellation with a valid medical certificate (MC) does not incur a cancellation charge" in knowledge
+    assert load_config()["booking"]["cancellation_policy"] in knowledge
     assert "automatic no-confirmation cancellation" in knowledge
     assert "a valid medical certificate is required" in knowledge
     assert "Saturday appointments are prepaid at SGD 300 for a single intervention" in build_system_prompt(

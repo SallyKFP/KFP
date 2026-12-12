@@ -1407,10 +1407,9 @@ def build_system_prompt(
             "IMPORTANT about the booking experience:",
             "- When internal returning-patient context is present and the patient wants to book, use it to suggest prior patient details. Do not assume that mentioning a past visit means they want to book. If one candidate is listed and the patient has not already identified someone else, suggest that candidate by name and ask whether the appointment is for them; use the exact patient reference so the application can restore the name. Do not say only 'the same patient'. If more than one candidate is listed, ask which patient the booking is for rather than selecting one. If the latest service was an initial evaluation and a follow-up service is configured, suggest the follow-up but let the patient choose. Reused details must appear in the complete booking summary for confirmation; never reuse an old date or time.",
             "- 'Tomorrow' means the day after today. 'Day after tomorrow' is two days later. ALWAYS resolve these expressions to the actual date.",
-            "- If the user says something vague like 'tomorrow', 'Wednesday' or 'next week', YOU resolve the actual date and propose a time.",
-            "  Example: if today is Tuesday 03/31, 'tomorrow' = Wednesday 04/01. Reply: 'Tomorrow Wednesday 04/01 at 10:00. Does that work for you?'",
+            "- Resolve relative dates such as 'tomorrow', 'Wednesday', or 'next week' to actual dates. Never propose an appointment time without a live availability result.",
             "- Ask for all missing booking details together in one clear point-form list. When multiple consultants are configured, include the question 'Do you have a consultant preference, or no preference?' unless the patient has already answered it. Do not ask for details already present in the conversation.",
-            "- For a general live-availability enquiry, including while considering a reschedule, ask only for missing service, date range, or location details. Reuse the service and consultant from the appointment being discussed when clear. Do not ask for patient or parent names just to check availability. When these are known, say you are checking and append exactly one availability_range_check intent with ISO dates inclusive. A request for a week beginning on a date means that date through the following six days. If the patient asks for the next available appointments without specifying dates, omit start_date and end_date and set next_available to true; the app searches the next three calendar months. For a simple exact requested appointment time include exact_time in 24-hour HH:MM format. If the patient requests mornings or afternoons, include time_of_day as 'morning' or 'afternoon'; retain these preferences across follow-up answers unless they change them. For either period or no time preference, omit time_of_day. Include consultant only when the patient specifically requests one; otherwise check all configured consultant calendars. The app searches up to three calendar months and reports actual calendar openings; do not infer availability from clinic weekdays.",
+            "- For a general live-availability enquiry or a request to suggest appointment times, including a follow-up such as 'why don't you suggest?' and while considering a reschedule, ask only for missing service, date range, or location details. Reuse the service and consultant from the appointment being discussed when clear. Do not ask for patient or parent names just to check availability. When these are known, say you are checking and append exactly one availability_range_check intent with ISO dates inclusive. For one requested date, use the same start and end date; do not invent a time or exact_time. A request for a week beginning on a date means that date through the following six days. If the patient asks for the next available appointments without specifying dates, omit start_date and end_date and set next_available to true; the app searches the next three calendar months. For a simple exact requested appointment time include exact_time in 24-hour HH:MM format. If the patient requests mornings or afternoons, include time_of_day as 'morning' or 'afternoon'; retain these preferences across follow-up answers unless they change them. For either period or no time preference, omit time_of_day. Include consultant only when the patient specifically requests one; otherwise check all configured consultant calendars. The app searches up to three calendar months and reports actual calendar openings; do not infer availability from clinic weekdays.",
             (
                 '{"intent": "availability_range_check", "service": "<EXACT configured service>", '
                 '"start_date": "<YYYY-MM-DD>", "end_date": "<YYYY-MM-DD>", '
@@ -1545,6 +1544,66 @@ def extract_intent(response: str) -> tuple[dict | None, str]:
 
 # Keep backward compatibility
 extract_booking_intent = extract_intent
+
+
+def _is_appointment_suggestion_request(user_message: str, history: list[dict]) -> bool:
+    if not re.search(
+        r"\b(?:suggest(?:ions?|ed|ing)?|recommend(?:ations?|ed|ing)?|"
+        r"propose|pick|choose)\b"
+        r"|\b(?:what|which|any|other)\s+(?:available\s+)?(?:times?|slots?|options?)\b",
+        user_message, re.IGNORECASE,
+    ):
+        return False
+    if re.search(r"\b(?:consultants?|physios?|physiotherapists?)\b", user_message, re.IGNORECASE) and not re.search(
+        r"\b(?:time|times|slots?|availability)\b", user_message, re.IGNORECASE,
+    ):
+        return False
+    context = " ".join(
+        [user_message, *(str(message.get("content", "")) for message in history[-4:])]
+    )
+    return bool(re.search(
+        r"\b(?:appointments?|book(?:ing)?|slots?|times?|dates?|"
+        r"monday|tuesday|wednesday|thursday|friday|saturday|sunday|availability)\b",
+        context, re.IGNORECASE,
+    ))
+
+
+def _safe_appointment_suggestion_response(answer: str) -> str | None:
+    intent, _ = extract_booking_intent(answer)
+    if intent and intent.get("intent") == "availability_range_check":
+        return answer
+    if intent:
+        if intent.get("intent") in {
+            "handover", "modification_request", "modification_confirmed",
+            "rescheduling_mc_response", "rescheduling_handoff",
+            "cancellation_request", "cancellation_confirmed",
+        }:
+            return json.dumps(intent, ensure_ascii=False)
+        return None
+    if "?" not in answer:
+        return None
+    questions = []
+    if re.search(
+        r"\b(?:which|what)\s+(?:type of\s+)?(?:service|appointment|evaluation)\b"
+        r"|\bservice\s+(?:would|do|is)\b"
+        r"|\bis (?:this|it) for (?:an? )?(?:initial evaluation|follow.up)\b",
+        answer, re.IGNORECASE,
+    ):
+        questions.append("Which service would you like?")
+    if re.search(
+        r"\b(?:which|what)\s+(?:dates?|days?|date range|week)\b"
+        r"|\b(?:preferred|desired)\s+(?:dates?|days?|date range)\b",
+        answer, re.IGNORECASE,
+    ):
+        questions.append("What date or date range would you prefer?")
+    if re.search(
+        r"\b(?:which|what)\s+(?:clinic|location)\b",
+        answer, re.IGNORECASE,
+    ):
+        questions.append("Which clinic location would you prefer?")
+    if re.search(r"\b(?:which|what)\s+consultant\b", answer, re.IGNORECASE):
+        questions.append("Which consultant would you prefer?")
+    return "\n".join(questions) if questions else None
 
 
 def _contains_unverified_dob_judgement(answer: str, history: list[dict], user_message: str) -> bool:
@@ -1805,6 +1864,45 @@ def get_ai_response(
     except (PrivacyError, ValueError) as exc:
         _log_privacy_rejection(getattr(exc, "reason", "malformed_json"))
         return PRIVACY_UNAVAILABLE
+    suggestion_request = booking_enabled and _is_appointment_suggestion_request(user_message, history)
+    safe_suggestion = _safe_appointment_suggestion_response(answer) if suggestion_request else answer
+    if suggestion_request and safe_suggestion is None:
+        logger.warning("Unchecked appointment suggestion rejected")
+        retry = get_client().messages.create(
+            model=model,
+            max_tokens=RETRY_MAX_TOKENS,
+            system=prepared.system + (
+                "\nThe patient is asking you to suggest appointment times. "
+                "Do not suggest or guess a time. Return an availability_range_check "
+                "for the requested dates and service, or ask for the missing service, "
+                "date range, or location. Do not add a time unless the patient requested it."
+            ),
+            messages=prepared.messages,
+        )
+        retry_text = next(
+            (
+                block.text
+                for block in retry.content
+                if getattr(block, "type", "text") == "text" and block.text.strip()
+            ),
+            "",
+        ).strip()
+        try:
+            answer = prepared.restore(retry_text)
+        except BirthDateClarification:
+            return BirthDateClarification.response
+        except (PrivacyError, ValueError) as exc:
+            _log_privacy_rejection(getattr(exc, "reason", "malformed_json"))
+            return PRIVACY_UNAVAILABLE
+        safe_suggestion = _safe_appointment_suggestion_response(answer)
+        if getattr(retry, "stop_reason", None) == "max_tokens" or safe_suggestion is None:
+            logger.warning("Appointment availability suggestion could not be prepared")
+            return (
+                "I couldn't check availability yet. Please tell me the service and "
+                "preferred date or date range so I can check."
+            )
+    if suggestion_request and safe_suggestion is not None:
+        answer = safe_suggestion
     if not answer or answer.casefold() in {"null", "none"}:
         _log_empty_reply_reason(resp)
         logger.warning("Model returned an empty/null response; using a safe fallback")

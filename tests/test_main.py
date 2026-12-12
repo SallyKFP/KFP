@@ -1722,6 +1722,82 @@ async def test_whatsapp_availability_range_intent_returns_calendar_results(mocke
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["available", "no_openings", "calendar_error"])
+async def test_whatsapp_suggested_times_come_from_calendar(mocker, outcome):
+    from datetime import date, time
+    from types import SimpleNamespace
+    from core.main import _process_message
+    from modules.booking.calendar import Slot
+
+    monday = date(2027, 1, 4)
+    config = {
+        "client": {"name": "Test", "timezone": "Asia/Singapore"},
+        "modules": {"booking": True},
+        "booking": {
+            "business_hours": {"start": "08:00", "end": "18:00"},
+            "services": [{"name": "Initial evaluation", "duration_minutes": 60, "price": 300}],
+            "locations": [{"name": "Main clinic", "address": "Test address", "days": ["monday"]}],
+        },
+    }
+    history = mocker.MagicMock()
+    history.get.return_value = [
+        {"role": "user", "content": "I want an initial evaluation on Monday 4 January 2027."},
+        {"role": "assistant", "content": "What time would you prefer?"},
+    ]
+    mocker.patch("core.main.HISTORY", history)
+    mocker.patch("core.main.CONFIG", config)
+    mocker.patch(
+        "core.main._handle_whatsapp_attendance_confirmation",
+        new_callable=mocker.AsyncMock, return_value=False,
+    )
+    mocker.patch(
+        "core.ai.prepare_request",
+        side_effect=lambda system, messages, **kwargs: SimpleNamespace(
+            system=system, messages=messages, restore=lambda text: text,
+        ),
+    )
+    model = mocker.MagicMock()
+    model.messages.create.side_effect = [
+        SimpleNamespace(
+            content=[SimpleNamespace(type="text", text="How about Monday at 10:00 AM?")],
+            stop_reason="end_turn",
+        ),
+        SimpleNamespace(
+            content=[SimpleNamespace(
+                type="text",
+                text='{"intent":"availability_range_check","service":"Initial evaluation",'
+                     '"start_date":"2027-01-04","end_date":"2027-01-04"}',
+            )],
+            stop_reason="end_turn",
+        ),
+    ]
+    mocker.patch("core.ai.get_client", return_value=model)
+    calendar = mocker.MagicMock()
+    if outcome == "calendar_error":
+        calendar.find_available_slots.side_effect = RuntimeError("calendar unavailable")
+    else:
+        calendar.find_available_slots.return_value = (
+            [Slot(monday, time(14), "Main clinic")] if outcome == "available" else []
+        )
+    mocker.patch("core.main._get_calendar_client", return_value=calendar)
+    send = mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
+
+    await _process_message("6591234567", "Why don't u suggest?")
+
+    assert model.messages.create.call_count == 2
+    calendar.find_available_slots.assert_called_once()
+    response = send.await_args.args[1]
+    assert "10:00" not in response
+    if outcome == "available":
+        assert "Monday, 04 January at 14:00" in response
+        assert "not booked or reserved" in response
+    elif outcome == "no_openings":
+        assert "couldn't find an available" in response
+    else:
+        assert "couldn't check availability" in response
+
+
+@pytest.mark.asyncio
 async def test_whatsapp_availability_preserves_morning_after_service_question(mocker):
     from core.main import _process_message
 

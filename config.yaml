@@ -24,7 +24,16 @@ booking:
   business_hours:
     start: "08:00"
     end: "18:00"
-  cancellation_policy: "For weekday and weekend appointments, cancellations/reschedulements are allowed more than 36 hours before the appointment. Within or exactly 36 hours, a cancellation with a valid medical certificate (MC) does not incur a cancellation charge, and rescheduling is allowed with a valid MC. Without a valid MC, a patient-requested cancellation incurs a charge equal to 100% of the physiotherapy fee; to reschedule, the appointment must be cancelled and rebooked from scratch, providing all booking details again. An automatic cancellation because attendance was not confirmed by the 36-hour reminder deadline does not incur an additional cancellation fee. Prepaid Saturday appointments are non-refundable if cancelled, including cancellations with an MC and automatic cancellations, but may be rescheduled to another available time slot under the same rules. Saturday rescheduling is handled by the administrative team."
+  cancellation_policy: |-
+    You can cancel and reschedule without incurring any cancellation fees if it is done with more than 36 hours notice.
+
+    Within or at 36 hours, a cancellation or reschedulement with a valid medical certificate (MC) will not incur a cancellation fee.
+
+    Without a valid MC, any cancellation or reschedulement will incur fees equal to 100% of the physiotherapy fee.
+
+    To reschedule, the appointment must be cancelled and rebooked from scratch, providing all booking details again.
+
+    For all Saturday appointment related queries, please contact the consultants at your next appointment.
   services:
     - name: "Initial evaluation"
       duration_minutes: 60

@@ -335,6 +335,11 @@ Conversation history is short-term context, not a permanent patient record: the 
 
 Availability searches can combine dates, weekdays, exact start times, time ranges, and morning (before 12:00) or afternoon (12:00 onward) preferences. Alternatives such as 10:00 on any day or 14:00 on Tuesdays are filtered separately before results are combined and sorted. Boundaries distinguish "from" (inclusive) from "after" (exclusive). The search returns up to 10 options; larger requests require clarification. A request for the next available appointments without dates searches the next three calendar months. The assistant interprets requests into filters and may ask for clarification; structured-search responses show the interpreted filters so patients can check them.
 
+When a patient asks Sally to suggest appointment times, she is instructed to search
+live availability rather than propose an unchecked time. For recognized suggestion
+requests, an unchecked model reply is retried and, if still unusable, replaced with
+an explicit request for the information needed to check.
+
 For responses requiring Claude, local rules select Claude Sonnet 5.5 for some multi-part questions, multiple-patient or multiple-appointment requests, references to earlier staff conversations, and contextual corrections. Other requests use Claude Haiku 5.5. These rules are approximate and can miss or overclassify requests; deterministic FAQ answers do not call either model. Both models use the same privacy processing, prompts, and booking and handover checks. Sonnet may cost more and be slower; Sonnet access must be enabled for the Anthropic account.
 
 With the dashboard database configured, WhatsApp patient text received while Sally is off and staff text delivered as WhatsApp Business app coexistence message echoes are sanitized and added to that history. Staff messages are identified separately to the model. Supported message echoes also switch Sally off for that chat. Captures apply only to notifications the app receives; messages that never reach the webhook cannot be detected. They are retained in arrival order, which can differ from the original conversation order.

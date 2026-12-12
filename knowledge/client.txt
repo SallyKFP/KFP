@@ -80,8 +80,18 @@ Please arrive at least 5 minutes before your appointment time to allow your chil
 
 Cancellation and latecoming
 ===================
-For weekday and weekend appointments, cancellations/reschedulements are allowed more than 36 hours before the appointment. Within or exactly 36 hours, a cancellation with a valid medical certificate (MC) does not incur a cancellation charge, and rescheduling is allowed with a valid MC. Without a valid MC, a patient-requested cancellation incurs a charge equivalent to 100% of the physiotherapy fee; to reschedule, the appointment must be cancelled and rebooked from scratch, providing all booking details again. The automatic no-confirmation cancellation does not add a cancellation fee.
-Saturday appointments are only for follow-up patients who have completed an initial evaluation. Each is a single intervention prepaid at SGD 300, and the payment is non-refundable if the appointment is cancelled, including with an MC or by automatic cancellation. Prepaid Saturday appointments may be rescheduled to another available time slot under the same 36-hour and MC rules. Saturday bookings and changes must be handled by the administrative team because the bot does not manage their payment route.
+You can cancel and reschedule without incurring any cancellation fees if it is done with more than 36 hours notice.
+
+Within or at 36 hours, a cancellation or reschedulement with a valid medical certificate (MC) will not incur a cancellation fee.
+
+Without a valid MC, any cancellation or reschedulement will incur fees equal to 100% of the physiotherapy fee.
+
+To reschedule, the appointment must be cancelled and rebooked from scratch, providing all booking details again.
+
+For all Saturday appointment related queries, please contact the consultants at your next appointment.
+
+The automatic no-confirmation cancellation does not add a cancellation fee.
+Saturday appointments are only for follow-up patients who have completed an initial evaluation. Saturday bookings and changes must be handled by the administrative team because the bot does not manage their payment route.
 For every rescheduling request, explain the applicable policy before proceeding. If the patient objects, disputes the policy, or requests an exception, stop the rescheduling workflow and say: "A member of our administrative team can assist you with this. Please contact the clinic directly." Do not claim that staff have been contacted.
 If you are late for your appointment, you will be seen for the remainder of the time your appointment was originally scheduled for.
 
