@@ -396,6 +396,18 @@ class PreparedRequest:
                 if key == "referral_name" and isinstance(value, str) and value in {"None", "none", "No referral"}:
                     restored[key] = "None"
                     continue
+                if data.get("intent") == "booking_draft" and key.endswith("name") and isinstance(value, str):
+                    # The detector sometimes hides only part of a name ("<ref> TEST").
+                    # The model saw the remaining words in the patient's own message, so
+                    # keep them: restored[key] already holds the real name plus those words.
+                    found = TOKEN.findall(value)
+                    extra = TOKEN.sub("", value)
+                    if key == "referral_name":
+                        extra = re.sub(r"^Dr\.?\s+", "", extra, flags=re.I)
+                    if (len(found) == 1 and found[0] in self._values
+                            and self._values[found[0]]["kind"] == "PERSON"
+                            and extra.strip() and re.fullmatch(r"[A-Za-z .'\-]{1,40}", extra)):
+                        continue
                 if (data.get("intent") == "booking_draft" and (value is None or (
                         isinstance(value, str) and not TOKEN_LIKE.search(re.sub(r"^Dr\.?\s+", "", value, flags=re.I))))):
                     # Blank, placeholder, or model-invented (real patient data is always a
@@ -490,6 +502,42 @@ def _answer_spans(text: str, previous: list[dict]) -> list[tuple[int, int, str]]
     return []
 
 
+_NOT_NAME_WORDS = {
+    "no", "yes", "none", "next", "week", "morning", "afternoon", "evening", "am", "pm",
+    "preference", "referral", "singapore", "evaluation", "intervention", "consultant", "dr",
+    "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+    "january", "february", "march", "april", "may", "june", "july", "august",
+    "september", "october", "november", "december", "sometime", "anytime", "any",
+}
+
+
+def _checklist_name_spans(text: str, previous: list[dict], public) -> list[tuple[int, int, str]]:
+    """Names given as numbered/bulleted answers to a request for full names.
+
+    The NLP model misses some names (e.g. with an upper-case word); a checklist
+    answer made only of capitalised words is a name, so hide it regardless.
+    """
+    if (not previous or previous[-1]["role"] not in {"assistant", "staff"}
+            or not re.search(r"full name", previous[-1]["content"], re.I)):
+        return []
+    spans = []
+    for line in re.finditer(r"(?m)^[ \t]*(?:\d+[.)]|[-*\u2022])[ \t]*(?P<body>.+)$", text):
+        for segment in re.finditer(r"[^;,]+", line.group("body")):
+            raw = segment.group()
+            value = raw.strip()
+            words = value.split()
+            if not 2 <= len(words) <= 5 or not all(re.fullmatch(r"[^\W\d_][\w'\-]*", w) and w[0].isupper() for w in words):
+                continue
+            if value.casefold() in _NOT_NAMES or any(w.casefold() in _NOT_NAME_WORDS for w in words):
+                continue
+            start = line.start("body") + segment.start() + len(raw) - len(raw.lstrip())
+            end = start + len(value)
+            if any(a <= start and end <= b for a, b in public):
+                continue
+            spans.append((start, end, "PERSON"))
+    return spans
+
+
 def sanitize_message(content: str, *, role: str, scope: str, previous: list[dict],
                      config: dict, knowledge: str) -> SanitizedText:
     """Run Presidio once, before storing a new user or assistant message."""
@@ -512,6 +560,7 @@ def sanitize_message(content: str, *, role: str, scope: str, previous: list[dict
             contextual = [s for s in contextual if s[0] > content.find(".")]
         if role == "user":
             contextual += _answer_spans(content, previous)
+            contextual += _checklist_name_spans(content, previous, public)
         general = [s for s in detector.spans(content)
                    if not any(a <= s[0] and s[1] <= b for a, b in public)]
         with get_mapping_store().session(scope) as values:
