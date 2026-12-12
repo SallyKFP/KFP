@@ -431,3 +431,14 @@ def test_blank_booking_fields_are_dropped_not_rejected():
     data = json.loads(out[out.index("{"):])
     assert data["parent_name"] == "Zotac Lim"
     assert "child_name" not in data and "child_dob" not in data and "booking_phone" not in data
+
+
+def test_plain_text_name_in_booking_draft_is_dropped_never_forwarded():
+    result = prepare("Her name is Zotac Lim")
+    parent = next(k for k, v in result._values.items() if v["kind"] == "PERSON")
+    reply = ('{"intent": "booking_draft", "service": "Initial evaluation", '
+             '"child_name": "Patient", "parent_name": "%s"}' % parent)
+    out = result.restore(reply)
+    data = json.loads(out[out.index("{"):])
+    assert "child_name" not in data
+    assert data["parent_name"] == "Zotac Lim"
