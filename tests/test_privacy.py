@@ -420,3 +420,14 @@ def test_privacy_rejection_logs_a_fixed_reason_without_content(monkeypatch, capl
     assert answer == privacy.PRIVACY_UNAVAILABLE
     assert "plain text, not a reference" in caplog.text
     assert secret not in caplog.text
+
+
+def test_blank_booking_fields_are_dropped_not_rejected():
+    result = prepare("Her name is Zotac Lim")
+    parent = next(k for k, v in result._values.items() if v["kind"] == "PERSON")
+    reply = ('{"intent": "booking_draft", "child_name": "", "child_dob": null, '
+             '"parent_name": "%s", "booking_phone": "<confirmed contact number>"}' % parent)
+    out = result.restore(reply)
+    data = json.loads(out[out.index("{"):])
+    assert data["parent_name"] == "Zotac Lim"
+    assert "child_name" not in data and "child_dob" not in data and "booking_phone" not in data
