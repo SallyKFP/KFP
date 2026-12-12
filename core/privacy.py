@@ -345,6 +345,21 @@ def _redact(text: str, spans: list, values: dict, used: dict) -> str:
     return AnonymizerEngine().anonymize(text=text, analyzer_results=results, operators=operators).text
 
 
+_BLANK_FIELD_VALUES = {"", "none", "null", "unknown", "n/a", "na", "not provided", "not yet provided", "tbc"}
+
+
+def _is_blank_field(value) -> bool:
+    """True for null, empty, or an obvious 'not collected' marker (never patient data)."""
+    if value is None:
+        return True
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    if TOKEN_LIKE.search(text):
+        return False
+    return text.casefold() in _BLANK_FIELD_VALUES or bool(re.fullmatch(r"<[^<>]{1,60}>", text))
+
+
 @dataclass
 class PreparedRequest:
     system: str
@@ -375,6 +390,11 @@ class PreparedRequest:
                 if key not in data:
                     continue
                 value = data[key]
+                if key != "referral_name" and _is_blank_field(value):
+                    # Not yet collected: no patient data to protect. Drop it so the
+                    # app asks for the missing detail instead of rejecting the reply.
+                    restored.pop(key, None)
+                    continue
                 if key == "referral_name" and isinstance(value, str) and value in {"None", "none", "No referral"}:
                     restored[key] = "None"
                     continue
