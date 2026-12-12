@@ -103,8 +103,11 @@ def test_json_restoration_is_safe_and_birthdate_is_normalized_locally():
     intent, _ = extract_booking_intent(result.restore(model_json))
     assert intent["child_dob"] == "2020-05-12"
     assert intent["child_name"] == "Lim Kai En"
+    # An unreferenced (invented) name is never forwarded; it is dropped so the app asks for it.
+    dropped = result.restore(json.dumps({"intent": "booking_draft", "child_name": "Invented Person"}))
+    assert "Invented Person" not in dropped
     with pytest.raises(privacy.PrivacyError):
-        result.restore(json.dumps({"intent": "booking_draft", "child_name": "Invented Person"}))
+        result.restore(json.dumps({"intent": "booking_draft", "child_name": "<PII_PERSON_" + "a" * 32 + ">"}))
 
 
 def test_ambiguous_birthdate_needs_clarification_and_does_not_become_scheduling_date():
@@ -431,3 +434,27 @@ def test_blank_booking_fields_are_dropped_not_rejected():
     data = json.loads(out[out.index("{"):])
     assert data["parent_name"] == "Zotac Lim"
     assert "child_name" not in data and "child_dob" not in data and "booking_phone" not in data
+
+
+def test_plain_text_name_in_booking_draft_is_dropped_never_forwarded():
+    result = prepare("Her name is Zotac Lim")
+    parent = next(k for k, v in result._values.items() if v["kind"] == "PERSON")
+    reply = ('{"intent": "booking_draft", "service": "Initial evaluation", '
+             '"child_name": "Patient", "parent_name": "%s"}' % parent)
+    out = result.restore(reply)
+    data = json.loads(out[out.index("{"):])
+    assert "child_name" not in data
+    assert data["parent_name"] == "Zotac Lim"
+
+
+def test_invented_referral_in_booking_draft_is_dropped_but_none_is_kept():
+    result = prepare("Her name is Zotac Lim")
+    parent = next(k for k, v in result._values.items() if v["kind"] == "PERSON")
+    for bad in ("Dr Tan", "No referral needed", "", None):
+        out = result.restore(json.dumps({"intent": "booking_draft", "parent_name": parent, "referral_name": bad}))
+        data = json.loads(out[out.index("{"):])
+        assert "referral_name" not in data and data["parent_name"] == "Zotac Lim"
+    out = result.restore(json.dumps({"intent": "booking_draft", "referral_name": "None"}))
+    assert json.loads(out[out.index("{"):])["referral_name"] == "None"
+    with pytest.raises(privacy.PrivacyError):
+        result.restore(json.dumps({"intent": "booking_draft", "referral_name": "<PII_PERSON_" + "a" * 32 + ">"}))

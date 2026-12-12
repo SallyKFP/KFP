@@ -393,13 +393,18 @@ class PreparedRequest:
                 if key not in data:
                     continue
                 value = data[key]
-                if key != "referral_name" and _is_blank_field(value):
-                    # Not yet collected: no patient data to protect. Drop it so the
-                    # app asks for the missing detail instead of rejecting the reply.
-                    restored.pop(key, None)
-                    continue
                 if key == "referral_name" and isinstance(value, str) and value in {"None", "none", "No referral"}:
                     restored[key] = "None"
+                    continue
+                if (data.get("intent") == "booking_draft" and (value is None or (
+                        isinstance(value, str) and not TOKEN_LIKE.search(re.sub(r"^Dr\.?\s+", "", value, flags=re.I))))):
+                    # Blank, placeholder, or model-invented (real patient data is always a
+                    # reference). Never forward it: drop it so the app asks the patient.
+                    restored.pop(key, None)
+                    continue
+                if key != "referral_name" and _is_blank_field(value):
+                    # Not yet collected: drop it instead of rejecting the reply.
+                    restored.pop(key, None)
                     continue
                 reference = value
                 if key == "referral_name" and isinstance(value, str):
