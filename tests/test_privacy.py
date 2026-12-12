@@ -458,3 +458,26 @@ def test_invented_referral_in_booking_draft_is_dropped_but_none_is_kept():
     assert json.loads(out[out.index("{"):])["referral_name"] == "None"
     with pytest.raises(privacy.PrivacyError):
         result.restore(json.dumps({"intent": "booking_draft", "referral_name": "<PII_PERSON_" + "a" * 32 + ">"}))
+
+
+def test_checklist_names_the_nlp_model_misses_are_still_hidden():
+    previous = [{"role": "assistant", "content": (
+        "To get started, please share:\n- The patient's full name and date of birth\n"
+        "- Your full name as the parent or guardian"
+    )}]
+    text = ("1. Initial evaluation\n2. Sometime next week, preferably Wednesday\n"
+            "3. Tom Monie TEST; 24 Nov 2025\n4. Harris Wood TEST\n5. Yes\n"
+            "6. Natalie Epton\n7. No preference\n8. Yes")
+    safe = privacy.sanitize_message(text, role="user", scope="checklist:test", previous=previous,
+                                    config=CONFIG, knowledge="")
+    for hidden in ("Tom Monie", "Harris Wood", "TEST", "Natalie Epton", "24 Nov 2025"):
+        assert hidden not in safe
+    for kept in ("Initial evaluation", "preferably Wednesday", "No preference", "Yes"):
+        assert kept in safe
+
+
+def test_partly_hidden_name_in_booking_draft_is_restored_with_its_extra_words():
+    result = prepare("Her name is Zotac Lim")
+    child = next(k for k, v in result._values.items() if v["kind"] == "PERSON")
+    out = result.restore(json.dumps({"intent": "booking_draft", "child_name": child + " TEST"}))
+    assert json.loads(out[out.index("{"):])["child_name"] == "Zotac Lim TEST"
