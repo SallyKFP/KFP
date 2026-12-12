@@ -565,15 +565,18 @@ def _log_privacy_rejection(reason: str, field: str | None = None, shape: str | N
     logger.error("Model reply rejected: invalid privacy references")
     if field in {"child_name", "parent_name", "child_dob", "booking_phone", "referral_name", "patient_name"}:
         # Static strings only (a test forbids dynamic log arguments).
-        field_messages = {
-            "child_name": "Privacy rejection field: child_name",
-            "parent_name": "Privacy rejection field: parent_name",
-            "child_dob": "Privacy rejection field: child_dob",
-            "booking_phone": "Privacy rejection field: booking_phone",
-            "referral_name": "Privacy rejection field: referral_name",
-            "patient_name": "Privacy rejection field: patient_name",
-        }
-        logger.error(field_messages[field])
+        if field == "child_name":
+            logger.error("Privacy rejection field: child_name")
+        elif field == "parent_name":
+            logger.error("Privacy rejection field: parent_name")
+        elif field == "child_dob":
+            logger.error("Privacy rejection field: child_dob")
+        elif field == "booking_phone":
+            logger.error("Privacy rejection field: booking_phone")
+        elif field == "referral_name":
+            logger.error("Privacy rejection field: referral_name")
+        else:
+            logger.error("Privacy rejection field: patient_name")
         if shape == "non-string":
             logger.error("Privacy rejection value kind: not a string")
         elif shape == "empty":
