@@ -32,9 +32,12 @@ class PrivacyError(RuntimeError):
     ``reason`` is one of a few fixed codes, never text from a message.
     """
 
-    def __init__(self, reason: str = "unspecified"):
+    def __init__(self, reason: str = "unspecified", field: str | None = None, shape: str | None = None):
         super().__init__("Privacy processing unavailable")
         self.reason = reason
+        # Fixed vocabulary only: a booking-JSON key name and a value category, never the value.
+        self.field = field
+        self.shape = shape
 
 
 class BirthDateClarification(PrivacyError):
@@ -402,7 +405,11 @@ class PreparedRequest:
                 if key == "referral_name" and isinstance(value, str):
                     reference = re.sub(r"^Dr\.?\s+", "", value, flags=re.I)
                 if not isinstance(reference, str) or not TOKEN.fullmatch(reference) or reference not in self._values:
-                    raise PrivacyError("field_not_a_reference")
+                    shape = ("non-string" if not isinstance(reference, str)
+                             else "empty" if not reference.strip()
+                             else "reference-not-in-request" if TOKEN.fullmatch(reference)
+                             else "plain-text")
+                    raise PrivacyError("field_not_a_reference", key, shape)
                 kind = self._values[reference]["kind"]
                 if key == "child_dob":
                     if kind != "DOB":
