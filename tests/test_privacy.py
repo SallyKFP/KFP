@@ -445,3 +445,16 @@ def test_plain_text_name_in_booking_draft_is_dropped_never_forwarded():
     data = json.loads(out[out.index("{"):])
     assert "child_name" not in data
     assert data["parent_name"] == "Zotac Lim"
+
+
+def test_invented_referral_in_booking_draft_is_dropped_but_none_is_kept():
+    result = prepare("Her name is Zotac Lim")
+    parent = next(k for k, v in result._values.items() if v["kind"] == "PERSON")
+    for bad in ("Dr Tan", "No referral needed", "", None):
+        out = result.restore(json.dumps({"intent": "booking_draft", "parent_name": parent, "referral_name": bad}))
+        data = json.loads(out[out.index("{"):])
+        assert "referral_name" not in data and data["parent_name"] == "Zotac Lim"
+    out = result.restore(json.dumps({"intent": "booking_draft", "referral_name": "None"}))
+    assert json.loads(out[out.index("{"):])["referral_name"] == "None"
+    with pytest.raises(privacy.PrivacyError):
+        result.restore(json.dumps({"intent": "booking_draft", "referral_name": "<PII_PERSON_" + "a" * 32 + ">"}))
