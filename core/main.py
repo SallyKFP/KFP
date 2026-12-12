@@ -1206,7 +1206,9 @@ def _contact_row_html(contact: dict, csrf: str) -> str:
         for gap in gaps:
             timestamp = gap.get("sent_at")
             when = (
-                datetime.fromtimestamp(timestamp, pytz.UTC).strftime("%d %b %Y %H:%M UTC")
+                datetime.fromtimestamp(timestamp, pytz.timezone("Asia/Singapore")).strftime(
+                    "%d %b %Y %H:%M SGT (GMT+8)"
+                )
                 if isinstance(timestamp, int) and 0 <= timestamp <= 4102444800
                 else "time unavailable"
             )

@@ -30,6 +30,46 @@ def test_parse_contact_lines():
     assert skipped == ["12345678901234567"]
 
 
+def test_contact_warning_shows_singapore_time_and_handles_missing_timestamp():
+    from datetime import datetime, timezone
+    from core.main import _contact_row_html
+
+    contact = {
+        "channel": "whatsapp",
+        "contact_id": "15551234567",
+        "bot_enabled": False,
+        "context_gaps": [
+            {
+                "sender": "patient",
+                "message_type": "reaction",
+                "sent_at": int(datetime(2026, 12, 12, 11, 22, tzinfo=timezone.utc).timestamp()),
+                "status": "unavailable",
+                "message_id": "reaction-1",
+            },
+            {
+                "sender": "patient",
+                "message_type": "image",
+                "sent_at": 1700000000,
+                "status": "pending",
+                "message_id": "image-1",
+            },
+            {
+                "sender": "patient",
+                "message_type": "document",
+                "sent_at": None,
+                "status": "unavailable",
+                "message_id": "document-1",
+            },
+        ],
+    }
+
+    result = _contact_row_html(contact, "csrf")
+
+    assert "patient, reaction, 12 Dec 2026 19:22 SGT (GMT+8) — unavailable" in result
+    assert "patient, image, 15 Nov 2023 06:13 SGT (GMT+8) — not confirmed saved" in result
+    assert "patient, document, time unavailable — unavailable" in result
+
+
 @pytest.fixture(autouse=True)
 def isolated_pending_bookings(monkeypatch):
     from core.pending_booking import PendingBookings
@@ -863,7 +903,7 @@ def test_missing_attachment_requires_acknowledgement_even_after_global_resume(
     _dashboard_login_as(dashboard_client, "staff", "test-dashboard-password")
     page = dashboard_client.get("/dashboard")
     assert "Missing conversation context" in page.text
-    assert "patient, image, 14 Nov 2023 22:13 UTC" in page.text
+    assert "patient, image, 15 Nov 2023 06:13 SGT (GMT+8)" in page.text
     csrf = _dashboard_csrf(page)
     response = dashboard_client.post("/dashboard/switch", data={
         "csrf_token": csrf, "scope": "contact", "channel": "whatsapp",
