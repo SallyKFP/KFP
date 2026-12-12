@@ -564,7 +564,24 @@ def _log_privacy_rejection(reason: str, field: str | None = None, shape: str | N
     """Fixed categories only: the rejected reply and the chat must never be logged."""
     logger.error("Model reply rejected: invalid privacy references")
     if field in {"child_name", "parent_name", "child_dob", "booking_phone", "referral_name", "patient_name"}:
-        logger.error("Privacy rejection field: %s (%s)", field, shape if shape in {"non-string", "empty", "reference-not-in-request", "plain-text"} else "unknown")
+        # Static strings only (a test forbids dynamic log arguments).
+        field_messages = {
+            "child_name": "Privacy rejection field: child_name",
+            "parent_name": "Privacy rejection field: parent_name",
+            "child_dob": "Privacy rejection field: child_dob",
+            "booking_phone": "Privacy rejection field: booking_phone",
+            "referral_name": "Privacy rejection field: referral_name",
+            "patient_name": "Privacy rejection field: patient_name",
+        }
+        logger.error(field_messages[field])
+        if shape == "non-string":
+            logger.error("Privacy rejection value kind: not a string")
+        elif shape == "empty":
+            logger.error("Privacy rejection value kind: empty")
+        elif shape == "reference-not-in-request":
+            logger.error("Privacy rejection value kind: reference not issued in this request")
+        elif shape == "plain-text":
+            logger.error("Privacy rejection value kind: plain text")
     if reason == "field_not_a_reference":
         logger.error("Privacy rejection reason: a name or date field in the booking data was plain text, not a reference")
     elif reason == "unknown_reference":
