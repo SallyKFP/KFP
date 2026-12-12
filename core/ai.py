@@ -560,9 +560,11 @@ def _assistant_already_requested_booking_details(history: list[dict]) -> bool:
     return False
 
 
-def _log_privacy_rejection(reason: str) -> None:
+def _log_privacy_rejection(reason: str, field: str | None = None, shape: str | None = None) -> None:
     """Fixed categories only: the rejected reply and the chat must never be logged."""
     logger.error("Model reply rejected: invalid privacy references")
+    if field in {"child_name", "parent_name", "child_dob", "booking_phone", "referral_name", "patient_name"}:
+        logger.error("Privacy rejection field: %s (%s)", field, shape if shape in {"non-string", "empty", "reference-not-in-request", "plain-text"} else "unknown")
     if reason == "field_not_a_reference":
         logger.error("Privacy rejection reason: a name or date field in the booking data was plain text, not a reference")
     elif reason == "unknown_reference":
@@ -1862,7 +1864,7 @@ def get_ai_response(
     except BirthDateClarification:
         return BirthDateClarification.response
     except (PrivacyError, ValueError) as exc:
-        _log_privacy_rejection(getattr(exc, "reason", "malformed_json"))
+        _log_privacy_rejection(getattr(exc, "reason", "malformed_json"), getattr(exc, "field", None), getattr(exc, "shape", None))
         return PRIVACY_UNAVAILABLE
     suggestion_request = booking_enabled and _is_appointment_suggestion_request(user_message, history)
     safe_suggestion = _safe_appointment_suggestion_response(answer) if suggestion_request else answer
@@ -1892,7 +1894,7 @@ def get_ai_response(
         except BirthDateClarification:
             return BirthDateClarification.response
         except (PrivacyError, ValueError) as exc:
-            _log_privacy_rejection(getattr(exc, "reason", "malformed_json"))
+            _log_privacy_rejection(getattr(exc, "reason", "malformed_json"), getattr(exc, "field", None), getattr(exc, "shape", None))
             return PRIVACY_UNAVAILABLE
         safe_suggestion = _safe_appointment_suggestion_response(answer)
         if getattr(retry, "stop_reason", None) == "max_tokens" or safe_suggestion is None:
