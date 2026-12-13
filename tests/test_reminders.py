@@ -458,6 +458,34 @@ async def test_send_reminders_sends_message_for_each_event():
     mock_service.events().patch.assert_called_once()
 
 
+
+@pytest.mark.asyncio
+async def test_send_reminders_only_phone_skips_other_numbers():
+    config = {
+        "client": {"timezone": "America/Argentina/Buenos_Aires"},
+        "booking": {"calendar_id": "test@calendar"},
+        "reminders": {
+            "whatsapp_template": {"name": "appointment_reminder", "language_code": "en"},
+        },
+    }
+    mock_service = MagicMock()
+    start_raw = appointment_two_days_ahead("America/Argentina/Buenos_Aires")
+    mock_service.events().list().execute.return_value = {
+        "items": [
+            make_mock_event("A - Jane", "Phone: 5491112345678\nPatient: Jane", start_raw),
+            make_mock_event("B - Joe", "WhatsApp: +6591234567\nPatient: Joe", start_raw),
+        ]
+    }
+    mock_wa = MagicMock()
+    mock_wa.send_template = AsyncMock()
+
+    count = await send_reminders(config, mock_service, mock_wa, only_phone="+6591234567")
+
+    assert count == 1
+    mock_wa.send_template.assert_called_once()
+    assert mock_wa.send_template.call_args.args[0] == "+6591234567"
+    mock_service.events().patch.assert_called_once()
+
 @pytest.mark.asyncio
 async def test_send_reminders_skips_event_without_phone():
     config = {

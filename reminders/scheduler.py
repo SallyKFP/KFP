@@ -484,11 +484,14 @@ async def send_reminders(
     should_send=None,
     schedule_followup: Callable[[str, dict, str], None] | None = None,
     record_sent: Callable[[str], None] | None = None,
+    only_phone: str | None = None,
 ) -> int:
     """
     Query Calendar for events two local calendar days ahead and send WhatsApp reminders.
+    When only_phone is given, events for any other number are skipped.
     Returns number of reminders sent.
     """
+    only_digits = re.sub(r"\D", "", only_phone) if only_phone else None
     reminder_start, reminder_end = _reminder_window(config)
 
     template = config["reminders"]["whatsapp_template"]
@@ -508,6 +511,8 @@ async def send_reminders(
             phone = extract_phone_from_description(description)
             if not phone:
                 logger.warning('Reminder skipped because contact number is missing')
+                continue
+            if only_digits is not None and re.sub(r"\D", "", phone) != only_digits:
                 continue
             if not extract_patient_name(event):
                 logger.warning('Reminder skipped because patient name is missing')
