@@ -457,6 +457,7 @@ def test_reminder_endpoint_sends_only_whatsapp_reminders(mocker, monkeypatch):
         mocker.ANY,
         should_send=mocker.ANY,
         schedule_followup=mocker.ANY,
+        record_sent=mocker.ANY,
     )
 
 

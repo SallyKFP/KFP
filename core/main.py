@@ -217,6 +217,23 @@ def _returning_patient_lookup_needed(user_text: str, history: list[dict]) -> boo
     )
 
 
+REMINDER_HISTORY_NOTE = (
+    "[Appointment reminder sent. Waiting for the patient to reply YES to confirm attendance.]"
+)
+CANCELLATION_HISTORY_NOTE = (
+    "[Appointment cancelled because attendance was not confirmed in time.]"
+)
+
+
+def _record_template_in_history(phone: str, note: str) -> None:
+    """Template messages are sent outside the chat flow; record them so a stale
+    earlier question is not mistaken for the last thing the patient was asked."""
+    try:
+        HISTORY.add(phone, "assistant", note)
+    except Exception:
+        logger.error("Template message not recorded in history")
+
+
 async def _send_whatsapp_lifecycle_template(
     template_key: str,
     event: dict,
@@ -237,6 +254,12 @@ async def _send_whatsapp_lifecycle_template(
             consultant_name,
             deadline if include_deadline else None,
         ),
+    )
+    _record_template_in_history(
+        phone,
+        CANCELLATION_HISTORY_NOTE
+        if template_key == "whatsapp_cancellation_template"
+        else REMINDER_HISTORY_NOTE,
     )
 
 
@@ -966,6 +989,7 @@ async def _send_scheduled_reminders() -> dict:
         WA,
         should_send=_reminder_allowed,
         schedule_followup=schedule_followup,
+        record_sent=lambda phone: _record_template_in_history(phone, REMINDER_HISTORY_NOTE),
     )
     result = {"sent": sent}
     logger.info('WhatsApp reminder run complete')
