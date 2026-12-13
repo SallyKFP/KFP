@@ -14,7 +14,7 @@ from pathlib import Path
 from urllib.parse import parse_qs
 
 import pytz
-from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 from starlette.middleware.sessions import SessionMiddleware
 
@@ -381,7 +381,10 @@ def _acquire_message_lock(phone: str, ttl: int = 15) -> bool:
 
 
 _seen_message_ids: dict[str, float] = {}  # WhatsApp message id -> expiry timestamp
-MESSAGE_DEDUPE_TTL = 60 * 60
+MESSAGE_DEDUPE_TTL = 7 * 24 * 60 * 60
+# Patient messages delivered later than this after they were sent (provider
+# retries, downtime) are saved to history but not answered.
+STALE_MESSAGE_SECONDS = 10 * 60
 
 
 def _first_delivery(phone: str, message_id: str | None) -> bool:
@@ -1605,7 +1608,7 @@ async def _capture_whatsapp_handover(phone: str, message: dict, sender: str) -> 
 
 
 @app.post("/webhook")
-async def receive_message(request: Request):
+async def receive_message(request: Request, background_tasks: BackgroundTasks):
     body = await request.body()
     if WHATSAPP_PROVIDER == "360dialog":
         signature = request.headers.get("x-360dialog-signature", "")
@@ -1695,11 +1698,18 @@ async def receive_message(request: Request):
             change = item.get("value", {})
             for message in change.get("messages", []):
                 if isinstance(message, dict) and message.get("type") != "revoke":
-                    await _receive_whatsapp_message(change, message)
+                    await _receive_whatsapp_message(change, message, background_tasks)
     return Response(status_code=200)
 
 
-async def _receive_whatsapp_message(change: dict, message: dict) -> None:
+def _message_is_stale(timestamp: object) -> bool:
+    sent_at = patient_message_timestamp(timestamp)
+    return sent_at is not None and time.time() - sent_at > STALE_MESSAGE_SECONDS
+
+
+async def _receive_whatsapp_message(
+    change: dict, message: dict, background_tasks: BackgroundTasks | None = None
+) -> None:
     phone = message.get("from")
     if not isinstance(phone, str) or not re.fullmatch(r"[1-9][0-9]{9,14}", phone):
         raise HTTPException(status_code=400, detail="Invalid WhatsApp sender.")
@@ -1738,6 +1748,38 @@ async def _receive_whatsapp_message(change: dict, message: dict) -> None:
             break
     if not await _sally_should_reply(phone, contact_label):
         await _capture_whatsapp_handover(phone, message, "patient")
+        return
+
+    if background_tasks is not None:
+        # Saving and pausing above stay inside the request so a failure is retried by
+        # the provider. Only the reply, which can outlast the provider's five-second
+        # limit, runs after the 200 is sent.
+        background_tasks.add_task(_answer_in_background, phone, msg_type, message, patient_at)
+        return
+    await _answer_whatsapp_message(phone, msg_type, message, patient_at)
+
+
+async def _answer_in_background(
+    phone: str, msg_type: str | None, message: dict, patient_at: int | None
+) -> None:
+    try:
+        await _answer_whatsapp_message(phone, msg_type, message, patient_at)
+    except Exception:
+        # The 200 is already sent, so the provider will not retry this message.
+        logger.error("Could not reply to WhatsApp message")
+
+
+async def _answer_whatsapp_message(
+    phone: str, msg_type: str | None, message: dict, patient_at: int | None
+) -> None:
+    message_id = message.get("id")
+    if _message_is_stale(message.get("timestamp")):
+        logger.info('Late message delivery saved to history without a reply')
+        try:
+            if msg_type == "text" and _first_delivery(phone, message_id):
+                HISTORY.add(phone, "user", message["text"]["body"], message_id=message_id)
+        except (MessageRevoked, PrivacyError, KeyError, IndexError):
+            pass
         return
 
     try:

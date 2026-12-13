@@ -1,3 +1,5 @@
+import asyncio
+import time
 import os
 import json
 import hashlib
@@ -3290,7 +3292,9 @@ def test_failed_processing_lets_the_provider_retry_through(mocker, monkeypatch):
     first = failing_client.post("/webhook", content=_whatsapp_text_body())
     retry = failing_client.post("/webhook", content=_whatsapp_text_body())
 
-    assert first.status_code == 500
+    # The reply runs after the 200 is sent, so a failure is logged and not retried
+    # by the provider; the message id is forgotten so a later redelivery still works.
+    assert first.status_code == 200
     assert retry.status_code == 200
     assert process.await_count == 2
 
@@ -3334,3 +3338,63 @@ def test_booking_details_provided_needs_two_names_and_a_date_of_birth():
     assert not _booking_details_provided([{"role": "user", "content": f"{person_a} {dob}"}], "")
     assert not _booking_details_provided([{"role": "user", "content": f"{person_a} {person_b}"}], "")
     assert _booking_details_provided([{"role": "user", "content": f"{person_a} {dob}"}], f"I am {person_b}")
+
+
+def _whatsapp_text_body_sent(seconds_ago: int):
+    payload = json.loads(_whatsapp_text_body())
+    message = payload["entry"][0]["changes"][0]["value"]["messages"][0]
+    message["timestamp"] = str(int(time.time()) - seconds_ago)
+    return json.dumps(payload)
+
+
+def test_whatsapp_reply_is_scheduled_after_the_response(mocker, monkeypatch):
+    from fastapi import BackgroundTasks
+    from core.main import _receive_whatsapp_message
+
+    monkeypatch.setattr("core.main._dashboard_store", None)
+    monkeypatch.setattr("core.main._sally_should_reply", mocker.AsyncMock(return_value=True))
+    answer = mocker.patch("core.main._answer_whatsapp_message", new_callable=mocker.AsyncMock)
+    tasks = BackgroundTasks()
+    message = json.loads(_whatsapp_text_body())["entry"][0]["changes"][0]["value"]["messages"][0]
+
+    asyncio.run(_receive_whatsapp_message({}, message, tasks))
+
+    assert len(tasks.tasks) == 1
+    answer.assert_not_awaited()
+
+
+def test_whatsapp_message_older_than_ten_minutes_is_saved_not_answered(mocker, monkeypatch):
+    monkeypatch.setattr("core.main.validate_webhook_signature", lambda *args: True)
+    monkeypatch.setattr("core.main._dashboard_store", None)
+    monkeypatch.setattr("core.main._sally_should_reply", mocker.AsyncMock(return_value=True))
+    process = mocker.AsyncMock(return_value=None)
+    monkeypatch.setattr("core.main._process_message", process)
+    history = mocker.MagicMock()
+    monkeypatch.setattr("core.main.HISTORY", history)
+
+    response = client.post("/webhook", content=_whatsapp_text_body_sent(11 * 60))
+
+    assert response.status_code == 200
+    process.assert_not_awaited()
+    history.add.assert_called_once_with(
+        "15551234567", "user", "I need help from a consultant", message_id="wamid.test-message"
+    )
+
+
+def test_whatsapp_recent_message_is_answered(mocker, monkeypatch):
+    monkeypatch.setattr("core.main.validate_webhook_signature", lambda *args: True)
+    monkeypatch.setattr("core.main._dashboard_store", None)
+    monkeypatch.setattr("core.main._sally_should_reply", mocker.AsyncMock(return_value=True))
+    process = mocker.AsyncMock(return_value=None)
+    monkeypatch.setattr("core.main._process_message", process)
+
+    response = client.post("/webhook", content=_whatsapp_text_body_sent(60))
+
+    assert response.status_code == 200
+    process.assert_awaited_once()
+
+
+def test_message_dedupe_lasts_a_week():
+    from core.main import MESSAGE_DEDUPE_TTL
+
+    assert MESSAGE_DEDUPE_TTL == 7 * 24 * 60 * 60
