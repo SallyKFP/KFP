@@ -434,7 +434,9 @@ class DashboardStore:
                 "AND status IN ('pending', 'gap') ORDER BY message_id FOR UPDATE",
                 (contact_id,),
             ).fetchall()
-            ids = [row[0] for row in rows]
+            # Compare sorted in Python: the database's ORDER BY follows its locale
+            # collation, which orders mixed-case message ids differently.
+            ids = sorted(row[0] for row in rows)
             if ids != sorted(expected_ids):
                 raise ContextGapError("Conversation warnings changed. Refresh the dashboard.")
             if ids:
