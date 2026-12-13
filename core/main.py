@@ -964,7 +964,7 @@ async def _send_whatsapp_handover(
     await WA.send_text(phone, reply)
 
 
-async def _send_scheduled_reminders() -> dict:
+async def _send_scheduled_reminders(only_phone: str | None = None) -> dict:
     if not CONFIG.get("modules", {}).get("reminders"):
         logger.info("Scheduled reminders skipped because the reminders module is disabled")
         return {"sent": 0}
@@ -983,6 +983,7 @@ async def _send_scheduled_reminders() -> dict:
             consultant_name,
         )
 
+    extra = {"only_phone": only_phone} if only_phone else {}
     sent = await send_reminders(
         CONFIG,
         calendar_service,
@@ -990,6 +991,7 @@ async def _send_scheduled_reminders() -> dict:
         should_send=_reminder_allowed,
         schedule_followup=schedule_followup,
         record_sent=lambda phone: _record_template_in_history(phone, REMINDER_HISTORY_NOTE),
+        **extra,
     )
     result = {"sent": sent}
     logger.info('WhatsApp reminder run complete')
@@ -3417,8 +3419,8 @@ async def _handle_rescheduling_handoff(phone: str):
 
 
 @app.post("/internal/send-reminders")
-async def trigger_reminders(request: Request):
+async def trigger_reminders(request: Request, only_phone: str | None = None):
     secret = request.headers.get("X-Internal-Secret", "")
     if secret != INTERNAL_SECRET:
         raise HTTPException(status_code=403)
-    return await _send_scheduled_reminders()
+    return await _send_scheduled_reminders(only_phone)

@@ -461,6 +461,22 @@ def test_reminder_endpoint_sends_only_whatsapp_reminders(mocker, monkeypatch):
     )
 
 
+def test_reminder_endpoint_only_phone_is_passed_through(mocker):
+    mocker.patch("core.main.CONFIG", {"modules": {"booking": True, "reminders": True}})
+    mock_calendar = mocker.MagicMock()
+    mocker.patch("core.main._get_calendar_client", return_value=mock_calendar)
+    send = mocker.patch("core.main.send_reminders", new_callable=mocker.AsyncMock, return_value=1)
+
+    response = client.post(
+        "/internal/send-reminders",
+        params={"only_phone": "+6591234567"},
+        headers={"X-Internal-Secret": "internalsecret"},
+    )
+
+    assert response.status_code == 200
+    assert send.await_args.kwargs["only_phone"] == "+6591234567"
+
+
 def test_reminder_endpoint_skips_telegram_without_token(mocker, monkeypatch):
     mocker.patch("core.main.CONFIG", {"modules": {"booking": True, "reminders": True}})
     mock_calendar = mocker.MagicMock()
