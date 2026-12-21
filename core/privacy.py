@@ -490,6 +490,45 @@ def _answer_spans(text: str, previous: list[dict]) -> list[tuple[int, int, str]]
     return []
 
 
+_LIST_ITEM = re.compile(r"(?m)^[ \t]*(?:(?P<num>\d{1,2})[.)]|[-*\u2022\u30fb])[ \t]*(?P<text>\S.*)$")
+_NUMBERED_ANSWER = re.compile(r"(?m)^[ \t]*(?P<num>\d{1,2})[.)][ \t]*(?P<text>\S.*)$")
+
+
+def _checklist_spans(text: str, previous: list[dict]) -> list[tuple[int, int, str]]:
+    """Treat an answer to a checklist item that asks for a name as a name.
+
+    The patient answers the assistant's list item by item ("2. YK wong; 24 Nov 2026").
+    Whatever detector guesses, the answer to a "name" question is a person's name.
+    """
+    if not previous or previous[-1]["role"] not in {"assistant", "staff"}:
+        return []
+    answers = list(_NUMBERED_ANSWER.finditer(text))
+    if len(answers) < 2:
+        return []
+    items = list(_LIST_ITEM.finditer(str(previous[-1]["content"])))
+    if not items:
+        return []
+    by_number = {int(m.group("num")): m.group("text") for m in items if m.group("num")}
+    spans = []
+    for answer in answers:
+        number = int(answer.group("num"))
+        question = by_number.get(number) if by_number else (
+            items[number - 1].group("text") if 0 < number <= len(items) else None)
+        if not question or not re.search(r"\bnames?\b", question, re.I):
+            continue
+        start = answer.start("text")
+        value = answer.group("text")
+        # Keep only the name: a date of birth or another detail may follow it.
+        cut = re.search(r"\s*(?:[;,(]|\s-\s|\s\d)", value)
+        if cut:
+            value = value[:cut.start()]
+        value = value.strip()
+        if (value and re.fullmatch(_NAME, value) and value.casefold() not in _NOT_NAMES
+                and value.split()[0].casefold() not in _NOT_NAME_STARTS):
+            spans.append((start, start + len(value), "PERSON"))
+    return spans
+
+
 def sanitize_message(content: str, *, role: str, scope: str, previous: list[dict],
                      config: dict, knowledge: str) -> SanitizedText:
     """Run Presidio once, before storing a new user or assistant message."""
@@ -512,6 +551,7 @@ def sanitize_message(content: str, *, role: str, scope: str, previous: list[dict
             contextual = [s for s in contextual if s[0] > content.find(".")]
         if role == "user":
             contextual += _answer_spans(content, previous)
+            contextual += _checklist_spans(content, previous)
         general = [s for s in detector.spans(content)
                    if not any(a <= s[0] and s[1] <= b for a, b in public)]
         with get_mapping_store().session(scope) as values:

@@ -458,3 +458,47 @@ def test_invented_referral_in_booking_draft_is_dropped_but_none_is_kept():
     assert json.loads(out[out.index("{"):])["referral_name"] == "None"
     with pytest.raises(privacy.PrivacyError):
         result.restore(json.dumps({"intent": "booking_draft", "referral_name": "<PII_PERSON_" + "a" * 32 + ">"}))
+
+
+def _sanitize_with_checklist(question, answer):
+    previous = [{"role": "assistant", "content": question}]
+    scope = "test:checklist"
+    safe = privacy.sanitize_message(
+        answer, role="user", scope=scope, previous=previous, config=CONFIG, knowledge="")
+    return safe
+
+
+CHECKLIST = (
+    "To schedule an appointment, please provide:\n"
+    "1. Your preferred date and time\n"
+    "2. The patient's full name and date of birth\n"
+    "3. Your full name\n"
+    "4. Whether the patient resides in Singapore\n"
+    "5. The referring person's name, if any\n"
+    "6. Your contact phone number\n"
+)
+
+
+def test_answers_to_name_items_are_treated_as_names_even_if_detector_misses():
+    safe = _sanitize_with_checklist(
+        CHECKLIST,
+        "1. Sometime next week in the afternoon\n2. YK wong; 24 Nov 2026\n3. Sidley Wong\n"
+        "4. Resident of SG\n5. Kaiser Soze\n6. Use this number",
+    )
+    assert "YK wong" not in safe and "Kaiser Soze" not in safe and "Sidley Wong" not in safe
+    assert "Sometime next week in the afternoon" in safe
+    assert "Resident of SG" in safe
+
+
+def test_checklist_no_referral_and_bullet_questions_are_handled():
+    bullets = CHECKLIST.replace("1. ", "- ").replace("2. ", "- ").replace("3. ", "- ").replace(
+        "4. ", "- ").replace("5. ", "- ").replace("6. ", "- ")
+    safe = _sanitize_with_checklist(
+        bullets, "1. next week\n2. YK wong; 24 Nov 2026\n3. Sidley Wong\n4. yes\n5. None\n6. same")
+    assert "YK wong" not in safe
+    assert "5. None" in safe
+
+
+def test_checklist_rule_ignores_non_checklist_replies():
+    safe = _sanitize_with_checklist("How can I help?", "1. hello\n2. there")
+    assert safe == "1. hello\n2. there"
