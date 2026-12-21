@@ -505,3 +505,27 @@ def test_referral_validation_error_becomes_a_question():
     from core.pending_booking import patient_facing_error
     assert "referring doctor" in patient_facing_error("Please provide a valid Referral.")
     assert patient_facing_error("Please provide a valid Patient DOB.") == "Please provide a valid Patient DOB."
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("Patient name: Wei Ming Tan\nparent name: Mary Tan\nReferral - Kaiser Soze", ["Wei Ming Tan", "Mary Tan", "Kaiser Soze"]),
+    ("Patient - Wei Ming Tan\nParent - Mary Tan\nReferal: Kaiser Soze", ["Wei Ming Tan", "Mary Tan", "Kaiser Soze"]),
+    ("Patient name = Wei Ming Tan\nReferrer: Dr Lee", ["Wei Ming Tan", "Lee"]),
+    ("Patient name: Wei Ming Tan\nReferral: none", ["Wei Ming Tan"]),
+])
+def test_label_variants_are_detected(text, expected):
+    assert [text[a:b] for a, b, _ in privacy.contextual_spans(text)] == expected
+
+
+def test_plain_referral_seen_in_conversation_is_kept_not_rejected():
+    prepared = privacy.PreparedRequest(
+        "", [{"role": "user", "content": "the doctor is Kaiser Soze"}], {})
+    out = prepared.restore('{"intent": "booking_draft", "referral_name": "Kaiser Soze"}')
+    assert json.loads(out)["referral_name"] == "Kaiser Soze"
+
+
+def test_plain_referral_not_in_conversation_is_still_dropped():
+    prepared = privacy.PreparedRequest(
+        "", [{"role": "user", "content": "hello"}], {})
+    out = prepared.restore('{"intent": "booking_draft", "referral_name": "Made Up"}')
+    assert "referral_name" not in json.loads(out)
