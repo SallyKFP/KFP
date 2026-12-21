@@ -63,6 +63,7 @@ from core.followups import (
 from core.privacy import PRIVACY_UNAVAILABLE, PrivacyError, remember_calendar_events, warm_privacy
 from core.patient_dates import validate_patient_dob
 from core.pending_booking import (
+    patient_facing_error,
     PENDING_BOOKINGS,
     existing_proposal,
     extract_general_observations,
@@ -2234,7 +2235,7 @@ async def _process_message(phone: str, user_text: str, *, message_id: str | None
                 timezone=CONFIG.get("client", {}).get("timezone", "UTC"),
             )
         except ValueError as exc:
-            response = str(exc)
+            response = patient_facing_error(str(exc))
         else:
             response = pending.summary
             if modification:

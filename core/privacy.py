@@ -484,6 +484,19 @@ def _answer_spans(text: str, previous: list[dict]) -> list[tuple[int, int, str]]
             and text.casefold() not in _NOT_NAMES
             and text.split()[0].casefold() not in _NOT_NAME_STARTS):
         return [(len(text) - len(text.lstrip()), len(text.rstrip()), "PERSON")]
+    if re.search(r"referr(?:al|ing)", question, re.I):
+        # A bare answer to the referral question ("Kaiser Soze", "Dr Tan", "it's Kaiser Soze")
+        # must be tokenised, otherwise the model writes the plain name and it is dropped.
+        stripped = text.strip().rstrip(".!")
+        lead = re.match(
+            r"(?:(?:it(?:'|’)?s|it is|the name is|name is|his name is|her name is)\s+)?"
+            r"(?:Dr\.?\s+)?", stripped, re.I)
+        name = stripped[lead.end():]
+        if (name and re.fullmatch(_NAME, name) and name.casefold() not in _NOT_NAMES
+                and name.casefold() not in {"nobody", "nil", "n/a", "na", "nope", "not applicable"}
+                and name.split()[0].casefold() not in _NOT_NAME_STARTS):
+            offset = len(text) - len(text.lstrip()) + lead.end()
+            return [(offset, offset + len(name), "PERSON")]
     if (re.search(r"(?:date of birth|dob|birth\s*date)\??\s*$", question, re.I)
             and re.fullmatch(_DATE, text.strip())):
         return [(len(text) - len(text.lstrip()), len(text.rstrip()), "DOB")]
