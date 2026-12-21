@@ -481,3 +481,27 @@ def test_plain_text_name_is_retried_once_with_reference_tokens(monkeypatch):
     assert answer != privacy.PRIVACY_UNAVAILABLE
     assert secret in answer
     assert len(systems) == 2 and "reference token" in systems[1]
+
+
+_REFERRAL_Q = [{"role": "assistant", "content": "Is there a referring doctor or other professional for this patient, or is there no referral?"}]
+
+
+@pytest.mark.parametrize("answer,name", [
+    ("Kaiser Soze", "Kaiser Soze"),
+    ("Dr Tan", "Tan"),
+    ("it's Kaiser Soze.", "Kaiser Soze"),
+])
+def test_bare_referral_answer_is_tokenised(answer, name):
+    spans = privacy._answer_spans(answer, _REFERRAL_Q)
+    assert [answer[a:b] for a, b, _ in spans] == [name]
+
+
+@pytest.mark.parametrize("answer", ["No referral", "none", "no", "Nobody"])
+def test_no_referral_answer_is_not_a_name(answer):
+    assert privacy._answer_spans(answer, _REFERRAL_Q) == []
+
+
+def test_referral_validation_error_becomes_a_question():
+    from core.pending_booking import patient_facing_error
+    assert "referring doctor" in patient_facing_error("Please provide a valid Referral.")
+    assert patient_facing_error("Please provide a valid Patient DOB.") == "Please provide a valid Patient DOB."
