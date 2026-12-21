@@ -3398,3 +3398,106 @@ def test_message_dedupe_lasts_a_week():
     from core.main import MESSAGE_DEDUPE_TTL
 
     assert MESSAGE_DEDUPE_TTL == 7 * 24 * 60 * 60
+
+
+def test_modification_already_shown_only_after_appointment_displayed(mocker):
+    from core.main import _modification_already_shown
+
+    get = mocker.patch("core.main._get_pending_modification")
+    get.return_value = {"appointment_shown": True}
+    assert _modification_already_shown("65") is True
+    get.return_value = {"appointment_shown": True, "awaiting_mc_confirmation": True}
+    assert _modification_already_shown("65") is False
+    get.return_value = {}
+    assert _modification_already_shown("65") is False
+    get.return_value = None
+    assert _modification_already_shown("65") is False
+
+
+@pytest.mark.asyncio
+async def test_modification_request_marks_appointment_shown(mocker):
+    from core.main import _start_modification_for_event
+
+    mocker.patch("core.main.HISTORY.add")
+    mocker.patch("core.main._modification_requires_mc", return_value=False)
+    save = mocker.patch("core.main._save_pending_modification")
+    mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
+    event = {"summary": "S", "date": "Monday", "time": "16:00"}
+    await _start_modification_for_event("65", event, "ok")
+    assert save.call_args.args[1]["appointment_shown"] is True
+
+
+@pytest.mark.asyncio
+async def test_pending_reschedule_state_is_passed_to_model(mocker):
+    import core.main as m
+
+    captured = {}
+
+    def fake_ai(*a, **kw):
+        captured.update(kw)
+        return "Which hour would you like?"
+
+    mocker.patch("core.main.get_ai_response", side_effect=fake_ai)
+    mocker.patch("core.main._get_pending_modification",
+                 return_value={"appointment_shown": True, "summary": "S"})
+    mocker.patch("core.main.HISTORY.add")
+    mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
+    handler = m._process_message
+    await handler("6591234567", "11 January 4:30pm")
+    assert "pending_reschedule_context" in captured
+
+
+def test_requested_slot_validates_and_flags_half_hours():
+    from core.main import _requested_slot, _requested_slot_text
+
+    assert _requested_slot({"requested_date": "2027-01-12", "requested_time": "15:00"}) == {
+        "requested_date": "2027-01-12", "requested_time": "15:00"}
+    assert _requested_slot({"requested_date": "tomorrow", "requested_time": "3pm"}) == {}
+    event = {"requested_date": "2027-01-11", "requested_time": "16:30"}
+    text = _requested_slot_text(event)
+    assert "only on the hour" in text and "requested_time" not in event
+    on_hour = {"requested_date": "2027-01-12", "requested_time": "15:00"}
+    assert "2027-01-12 at 15:00" in _requested_slot_text(on_hour)
+    assert _requested_slot_text({}) == ""
+
+
+@pytest.mark.asyncio
+async def test_modification_request_keeps_date_given_in_first_message(mocker):
+    from core.main import _start_modification_for_event
+
+    mocker.patch("core.main.HISTORY.add")
+    mocker.patch("core.main._modification_requires_mc", return_value=False)
+    mocker.patch("core.main._save_pending_modification")
+    send = mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
+    event = {"summary": "S", "date": "Monday", "time": "16:00"}
+    await _start_modification_for_event(
+        "65", event, "ok",
+        requested_slot={"requested_date": "2027-01-12", "requested_time": "15:00"},
+    )
+    assert "You asked for 2027-01-12 at 15:00" in send.call_args.args[1]
+    assert "What new date and time" not in send.call_args.args[1]
+
+
+@pytest.mark.asyncio
+async def test_repeated_lookup_is_retried_once_for_a_booking_draft(mocker):
+    import core.main as m
+
+    calls = []
+
+    def fake_ai(*a, **kw):
+        calls.append(kw)
+        if len(calls) == 1:
+            return 'Sure.\n{"intent": "modification_request"}'
+        return "Which hour would you like?"
+
+    mocker.patch("core.main.get_ai_response", side_effect=fake_ai)
+    mocker.patch("core.main._get_pending_modification",
+                 return_value={"appointment_shown": True, "summary": "S"})
+    lookup = mocker.patch("core.main._handle_modification_request", new_callable=mocker.AsyncMock)
+    mocker.patch("core.main.HISTORY.add")
+    send = mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
+    await m._process_message("6591234567", "11 January 4:30pm")
+    assert len(calls) == 2
+    assert "wrongly repeated" in calls[1]["pending_reschedule_context"]
+    lookup.assert_not_called()
+    assert send.call_args.args[1] == "Which hour would you like?"

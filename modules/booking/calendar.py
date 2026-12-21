@@ -90,8 +90,21 @@ def sync_appointment_attendance(service, calendar_id: str, timezone) -> None:
                     body["summary"] = updated_summary
                 if body:
                     _patch_event(service, calendar_id, event, body)
-            except Exception:
-                logger.error("Could not sync attendance for a calendar event")
+            except Exception as exc:
+                # Fixed messages only (privacy policy): the HTTP status picks which one.
+                status = getattr(getattr(exc, "resp", None), "status", None)
+                if status in (401, 403):
+                    logger.error("Could not sync attendance for a calendar event: access denied by Google Calendar")
+                elif status == 404:
+                    logger.error("Could not sync attendance for a calendar event: event or calendar not found")
+                elif status == 429:
+                    logger.error("Could not sync attendance for a calendar event: Google Calendar rate limit")
+                elif isinstance(status, int) and status >= 500:
+                    logger.error("Could not sync attendance for a calendar event: Google Calendar server error")
+                elif isinstance(status, int):
+                    logger.error("Could not sync attendance for a calendar event: Google Calendar rejected the update")
+                else:
+                    logger.error("Could not sync attendance for a calendar event: not a Google API error")
         page_token = response.get("nextPageToken")
         if not page_token:
             return

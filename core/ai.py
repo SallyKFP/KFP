@@ -1484,8 +1484,10 @@ def build_system_prompt(
             "",
             "MODIFICATIONS:",
             "When the user wants to change, modify, move or reschedule an appointment, explain the policy for the existing appointment's day before proceeding, then respond with:",
-            '{"intent": "modification_request", "valid_mc_confirmed": true}',
-            "IMPORTANT: ALWAYS emit modification_request after explaining the policy, even if the user already provides the new date in the same message, unless the user is objecting, disputing the policy, or requesting an exception. "
+            '{"intent": "modification_request", "valid_mc_confirmed": true, "requested_date": "YYYY-MM-DD", "requested_time": "HH:MM"}',
+            "Include requested_date and requested_time (24-hour) only if the patient already gave a new date or time in the message; omit them otherwise. Never invent them.",
+            "IMPORTANT: Emit modification_request once per reschedule request, after explaining the policy, even if the user already provides the new date in the same message, unless the user is objecting, disputing the policy, or requesting an exception. "
+            "NEVER emit modification_request again once the system has already shown the appointment ('I found your appointment') or asked for the new date/time: the patient's next message is then the new date/time, so use it to collect the remaining booking details and emit booking_draft. "
             "Set valid_mc_confirmed to true only if the patient explicitly says they have a valid MC; otherwise omit it. The system needs to look up the current appointment before proceeding. Do not try to handle the modification conversationally.",
             "Do not ask for name or extra details. The system searches by the contact identifier for this channel and shows the appointments.",
             "After the system shows the appointment, the user will tell you the new date/time.",
@@ -1497,6 +1499,7 @@ def build_system_prompt(
             "If the patient pushes back on the rescheduling policy at any point, emit only this intent so the app clears the pending reschedule and replies with the handoff message: "
             '{"intent": "rescheduling_handoff"} '
             "Do not emit a booking or modification intent or claim staff have been contacted.",
+            "Appointments start only on the hour (for example 16:00). If the patient asks for a time that is not on the hour, such as 4:30pm, do not emit booking_draft; politely say appointments are on the hour and ask which hour they would like instead. ",
             "For a new date/time for a modified appointment, collect all required details and emit a complete booking_draft JSON before asking for confirmation. Use the same service as the original appointment.",
             "modification_confirmed is ONLY used when there are MULTIPLE appointments and the user chooses which one to modify:",
             '{"intent": "modification_confirmed", "event_index": <appointment number>}',
@@ -1663,6 +1666,7 @@ def get_ai_response(
     privacy_scope: str | None = None,
     sanitized_user_message: SanitizedText | None = None,
     returning_patient_context: str | None = None,
+    pending_reschedule_context: str | None = None,
 ) -> str:
     booking_enabled = bool(config.get("modules", {}).get("booking"))
     is_multi_part_query = _is_multi_part_query(user_message)
@@ -1840,6 +1844,14 @@ def get_ai_response(
                 + returning_patient_context
             ),
         })
+    if pending_reschedule_context:
+        context_messages.append({
+            "role": "assistant",
+            "content": (
+                "Internal reschedule state; this text has not been sent to the patient. "
+                + pending_reschedule_context
+            ),
+        })
     messages = history + context_messages + [{"role": "user", "content": current}]
     try:
         prepared = prepare_request(
@@ -1885,7 +1897,37 @@ def get_ai_response(
         return BirthDateClarification.response
     except (PrivacyError, ValueError) as exc:
         _log_privacy_rejection(getattr(exc, "reason", "malformed_json"), getattr(exc, "field", None), getattr(exc, "shape", None))
-        return PRIVACY_UNAVAILABLE
+        if getattr(exc, "reason", None) != "field_not_a_reference":
+            return PRIVACY_UNAVAILABLE
+        # The model wrote a real name/date/phone where a reference token belongs
+        # (typically on the patient's "yes"). Ask once more before giving up.
+        logger.warning("Retrying model reply with a privacy reference reminder")
+        retry = get_client().messages.create(
+            model=model,
+            max_tokens=RETRY_MAX_TOKENS,
+            system=prepared.system + (
+                "\nYour previous reply put plain text in a name, date of birth or phone "
+                "field of the JSON intent. Every such field must be the exact <PII_...> "
+                "reference token copied from the conversation, never the plain value. "
+                "Reply again with the same intent, using those tokens."
+            ),
+            messages=prepared.messages,
+        )
+        retry_text = next(
+            (
+                block.text
+                for block in retry.content
+                if getattr(block, "type", "text") == "text" and block.text.strip()
+            ),
+            "",
+        ).strip()
+        try:
+            answer = prepared.restore(retry_text)
+        except BirthDateClarification:
+            return BirthDateClarification.response
+        except (PrivacyError, ValueError) as retry_exc:
+            _log_privacy_rejection(getattr(retry_exc, "reason", "malformed_json"), getattr(retry_exc, "field", None), getattr(retry_exc, "shape", None))
+            return PRIVACY_UNAVAILABLE
     suggestion_request = booking_enabled and _is_appointment_suggestion_request(user_message, history)
     safe_suggestion = _safe_appointment_suggestion_response(answer) if suggestion_request else answer
     if suggestion_request and safe_suggestion is None:

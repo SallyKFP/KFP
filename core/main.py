@@ -2095,12 +2095,48 @@ async def _process_message(phone: str, user_text: str, *, message_id: str | None
     }
     if returning_patient_context:
         ai_kwargs["returning_patient_context"] = returning_patient_context
+    if _modification_already_shown(phone):
+        ai_kwargs["pending_reschedule_context"] = (
+            "A reschedule is in progress: the patient's current appointment and the "
+            "rescheduling policy have already been shown, and the system is waiting "
+            "for the new date and time. Treat the patient's message as that new "
+            "date/time. Do not emit modification_request or recap the existing "
+            "appointment. Appointments start only on the hour. Collect any missing "
+            "booking details and emit booking_draft."
+        )
+        _slot = _get_pending_modification(phone) or {}
+        if _slot.get("requested_date") or _slot.get("requested_time"):
+            ai_kwargs["pending_reschedule_context"] += (
+                " The patient already asked for: date "
+                f"{_slot.get('requested_date', 'not given')}, time "
+                f"{_slot.get('requested_time', 'not given')}. Use it for the booking draft "
+                "unless they change it."
+            )
     ai_response = get_ai_response(
         user_text, history, CONFIG, KNOWLEDGE, **ai_kwargs,
     )
 
     # Check for intent
     intent, visible_response = extract_booking_intent(ai_response)
+
+    if (
+        intent
+        and intent.get("intent") == "modification_request"
+        and _modification_already_shown(phone)
+    ):
+        # The lookup already ran. Ask the model once more for the booking draft.
+        retry_kwargs = dict(ai_kwargs)
+        retry_kwargs["pending_reschedule_context"] = (
+            retry_kwargs.get("pending_reschedule_context", "")
+            + " Your previous reply wrongly repeated modification_request. Reply again: "
+            "use the patient's message as the new date/time, never emit modification_request, "
+            "and emit booking_draft once every required detail is known, otherwise ask for "
+            "the missing details."
+        )
+        ai_response = get_ai_response(
+            user_text, history, CONFIG, KNOWLEDGE, **retry_kwargs,
+        )
+        intent, visible_response = extract_booking_intent(ai_response)
 
     if intent and intent.get("intent") == "handover":
         if (
@@ -2300,11 +2336,20 @@ async def _process_message(phone: str, user_text: str, *, message_id: str | None
             await _handle_cancellation_request(phone, visible_response)
         elif intent_type == "cancellation_confirmed":
             await _handle_cancellation_confirmed(phone, intent, visible_response)
+        elif intent_type == "modification_request" and _modification_already_shown(phone):
+            # The appointment and policy were already shown; don't repeat them.
+            msg = visible_response or (
+                "Thank you. Could you please confirm the new date and time, "
+                "and I will show the updated booking details for you to confirm?"
+            )
+            HISTORY.add(phone, "assistant", msg)
+            await WA.send_text(phone, msg)
         elif intent_type == "modification_request":
             await _handle_modification_request(
                 phone,
                 visible_response,
                 valid_mc_confirmed=intent.get("valid_mc_confirmed") is True,
+                requested_slot=_requested_slot(intent),
             )
         elif intent_type == "modification_confirmed":
             await _handle_modification_confirmed(phone, intent, visible_response)
@@ -3274,7 +3319,10 @@ async def _start_modification_for_event(
     visible_response: str,
     *,
     valid_mc_confirmed: bool = False,
+    requested_slot: dict | None = None,
 ) -> None:
+    if requested_slot:
+        event.update(requested_slot)
     if event["date"].startswith("Saturday"):
         await _send_whatsapp_handover(
             phone,
@@ -3304,7 +3352,7 @@ async def _start_modification_for_event(
         event.pop("awaiting_mc_confirmation", None)
         if valid_mc_confirmed:
             event["valid_mc_confirmed"] = True
-        _save_pending_modification(phone, event)
+        event["appointment_shown"] = True
         msg = (
             f"{visible_response}\n\n"
             f"I found your appointment:\n"
@@ -3314,11 +3362,56 @@ async def _start_modification_for_event(
             "Rescheduling is allowed only when requested more than 36 hours before "
             "the appointment. Within or exactly 36 hours, a valid medical certificate "
             "(MC) is required.\n\n"
-            "What new date and time would you prefer? I will show the updated booking "
-            "details for you to confirm."
+            + (
+                _requested_slot_text(event)
+                or "What new date and time would you prefer? I will show the updated "
+                "booking details for you to confirm."
+            )
         )
+        _save_pending_modification(phone, event)
     HISTORY.add(phone, "assistant", msg)
     await WA.send_text(phone, msg)
+
+
+def _requested_slot(intent: dict) -> dict:
+    """Validated new date/time the patient already gave with a modification request."""
+    slot = {}
+    raw_date = str(intent.get("requested_date") or "").strip()
+    raw_time = str(intent.get("requested_time") or "").strip()
+    try:
+        slot["requested_date"] = datetime.strptime(raw_date, "%Y-%m-%d").date().isoformat()
+    except ValueError:
+        pass
+    try:
+        slot["requested_time"] = datetime.strptime(raw_time, "%H:%M").strftime("%H:%M")
+    except ValueError:
+        pass
+    return slot
+
+
+def _requested_slot_text(event: dict) -> str:
+    """Sentence about a slot the patient already gave; empty if none."""
+    requested_time = event.get("requested_time")
+    requested_date = event.get("requested_date")
+    if not (requested_date or requested_time):
+        return ""
+    if requested_time and not requested_time.endswith(":00"):
+        event.pop("requested_time", None)
+        return (
+            f"You asked for {requested_time}, but appointments start only on the hour "
+            "(for example 16:00). Which hour would you like instead?"
+        )
+    when = " at ".join(part for part in (requested_date, requested_time) if part)
+    return f"You asked for {when}. Please confirm that works, or send a different date and time."
+
+
+def _modification_already_shown(phone: str) -> bool:
+    event = _get_pending_modification(phone)
+    return bool(
+        event
+        and event.get("appointment_shown")
+        and not event.get("awaiting_mc_confirmation")
+    )
 
 
 async def _handle_modification_request(
@@ -3326,6 +3419,7 @@ async def _handle_modification_request(
     visible_response: str,
     *,
     valid_mc_confirmed: bool = False,
+    requested_slot: dict | None = None,
 ):
     """User wants to modify — show their events and ask for new date.
     The old event is NOT deleted yet. It gets deleted when the new booking is confirmed."""
@@ -3347,12 +3441,15 @@ async def _handle_modification_request(
             events[0],
             visible_response,
             valid_mc_confirmed=valid_mc_confirmed,
+            requested_slot=requested_slot,
         )
         return
     else:
-        if valid_mc_confirmed:
-            for event in events:
+        for event in events:
+            if valid_mc_confirmed:
                 event["valid_mc_confirmed"] = True
+            if requested_slot:
+                event.update(requested_slot)
         _save_pending_cancellation(phone, events)
         lines = [f"{visible_response}\n\nI found these appointments:\n"]
         for i, e in enumerate(events, 1):
@@ -3428,10 +3525,12 @@ async def _handle_rescheduling_mc_response(phone: str, intent: dict):
         event.pop("awaiting_mc_confirmation", None)
         event["valid_mc_confirmed"] = True
         _save_pending_modification(phone, event)
-        msg = (
-            "Thank you for confirming. What new date and time would you prefer? "
+        msg = "Thank you for confirming. " + (
+            _requested_slot_text(event)
+            or "What new date and time would you prefer? "
             "I will show the updated booking details for you to confirm."
         )
+        _save_pending_modification(phone, event)
         HISTORY.add(phone, "assistant", msg)
         await WA.send_text(phone, msg)
         return
