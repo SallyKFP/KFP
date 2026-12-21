@@ -3398,3 +3398,30 @@ def test_message_dedupe_lasts_a_week():
     from core.main import MESSAGE_DEDUPE_TTL
 
     assert MESSAGE_DEDUPE_TTL == 7 * 24 * 60 * 60
+
+
+def test_modification_already_shown_only_after_appointment_displayed(mocker):
+    from core.main import _modification_already_shown
+
+    get = mocker.patch("core.main._get_pending_modification")
+    get.return_value = {"appointment_shown": True}
+    assert _modification_already_shown("65") is True
+    get.return_value = {"appointment_shown": True, "awaiting_mc_confirmation": True}
+    assert _modification_already_shown("65") is False
+    get.return_value = {}
+    assert _modification_already_shown("65") is False
+    get.return_value = None
+    assert _modification_already_shown("65") is False
+
+
+@pytest.mark.asyncio
+async def test_modification_request_marks_appointment_shown(mocker):
+    from core.main import _start_modification_for_event
+
+    mocker.patch("core.main.HISTORY.add")
+    mocker.patch("core.main._modification_requires_mc", return_value=False)
+    save = mocker.patch("core.main._save_pending_modification")
+    mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
+    event = {"summary": "S", "date": "Monday", "time": "16:00"}
+    await _start_modification_for_event("65", event, "ok")
+    assert save.call_args.args[1]["appointment_shown"] is True

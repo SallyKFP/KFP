@@ -1485,7 +1485,8 @@ def build_system_prompt(
             "MODIFICATIONS:",
             "When the user wants to change, modify, move or reschedule an appointment, explain the policy for the existing appointment's day before proceeding, then respond with:",
             '{"intent": "modification_request", "valid_mc_confirmed": true}',
-            "IMPORTANT: ALWAYS emit modification_request after explaining the policy, even if the user already provides the new date in the same message, unless the user is objecting, disputing the policy, or requesting an exception. "
+            "IMPORTANT: Emit modification_request once per reschedule request, after explaining the policy, even if the user already provides the new date in the same message, unless the user is objecting, disputing the policy, or requesting an exception. "
+            "NEVER emit modification_request again once the system has already shown the appointment ('I found your appointment') or asked for the new date/time: the patient's next message is then the new date/time, so use it to collect the remaining booking details and emit booking_draft. "
             "Set valid_mc_confirmed to true only if the patient explicitly says they have a valid MC; otherwise omit it. The system needs to look up the current appointment before proceeding. Do not try to handle the modification conversationally.",
             "Do not ask for name or extra details. The system searches by the contact identifier for this channel and shows the appointments.",
             "After the system shows the appointment, the user will tell you the new date/time.",

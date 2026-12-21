@@ -2300,6 +2300,14 @@ async def _process_message(phone: str, user_text: str, *, message_id: str | None
             await _handle_cancellation_request(phone, visible_response)
         elif intent_type == "cancellation_confirmed":
             await _handle_cancellation_confirmed(phone, intent, visible_response)
+        elif intent_type == "modification_request" and _modification_already_shown(phone):
+            # The appointment and policy were already shown; don't repeat them.
+            msg = visible_response or (
+                "Thank you. Could you please confirm the new date and time, "
+                "and I will show the updated booking details for you to confirm?"
+            )
+            HISTORY.add(phone, "assistant", msg)
+            await WA.send_text(phone, msg)
         elif intent_type == "modification_request":
             await _handle_modification_request(
                 phone,
@@ -3304,6 +3312,7 @@ async def _start_modification_for_event(
         event.pop("awaiting_mc_confirmation", None)
         if valid_mc_confirmed:
             event["valid_mc_confirmed"] = True
+        event["appointment_shown"] = True
         _save_pending_modification(phone, event)
         msg = (
             f"{visible_response}\n\n"
@@ -3319,6 +3328,15 @@ async def _start_modification_for_event(
         )
     HISTORY.add(phone, "assistant", msg)
     await WA.send_text(phone, msg)
+
+
+def _modification_already_shown(phone: str) -> bool:
+    event = _get_pending_modification(phone)
+    return bool(
+        event
+        and event.get("appointment_shown")
+        and not event.get("awaiting_mc_confirmation")
+    )
 
 
 async def _handle_modification_request(
