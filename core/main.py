@@ -2095,6 +2095,15 @@ async def _process_message(phone: str, user_text: str, *, message_id: str | None
     }
     if returning_patient_context:
         ai_kwargs["returning_patient_context"] = returning_patient_context
+    if _modification_already_shown(phone):
+        ai_kwargs["pending_reschedule_context"] = (
+            "A reschedule is in progress: the patient's current appointment and the "
+            "rescheduling policy have already been shown, and the system is waiting "
+            "for the new date and time. Treat the patient's message as that new "
+            "date/time. Do not emit modification_request or recap the existing "
+            "appointment. Appointments start only on the hour. Collect any missing "
+            "booking details and emit booking_draft."
+        )
     ai_response = get_ai_response(
         user_text, history, CONFIG, KNOWLEDGE, **ai_kwargs,
     )

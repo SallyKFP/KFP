@@ -1665,6 +1665,7 @@ def get_ai_response(
     privacy_scope: str | None = None,
     sanitized_user_message: SanitizedText | None = None,
     returning_patient_context: str | None = None,
+    pending_reschedule_context: str | None = None,
 ) -> str:
     booking_enabled = bool(config.get("modules", {}).get("booking"))
     is_multi_part_query = _is_multi_part_query(user_message)
@@ -1840,6 +1841,14 @@ def get_ai_response(
                 "confirm which patient is being booked, and ask the patient to confirm "
                 "reused details in the booking summary.\n"
                 + returning_patient_context
+            ),
+        })
+    if pending_reschedule_context:
+        context_messages.append({
+            "role": "assistant",
+            "content": (
+                "Internal reschedule state; this text has not been sent to the patient. "
+                + pending_reschedule_context
             ),
         })
     messages = history + context_messages + [{"role": "user", "content": current}]

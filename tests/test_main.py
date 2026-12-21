@@ -3425,3 +3425,23 @@ async def test_modification_request_marks_appointment_shown(mocker):
     event = {"summary": "S", "date": "Monday", "time": "16:00"}
     await _start_modification_for_event("65", event, "ok")
     assert save.call_args.args[1]["appointment_shown"] is True
+
+
+@pytest.mark.asyncio
+async def test_pending_reschedule_state_is_passed_to_model(mocker):
+    import core.main as m
+
+    captured = {}
+
+    def fake_ai(*a, **kw):
+        captured.update(kw)
+        return "Which hour would you like?"
+
+    mocker.patch("core.main.get_ai_response", side_effect=fake_ai)
+    mocker.patch("core.main._get_pending_modification",
+                 return_value={"appointment_shown": True, "summary": "S"})
+    mocker.patch("core.main.HISTORY.add")
+    mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
+    handler = m._process_message
+    await handler("6591234567", "11 January 4:30pm")
+    assert "pending_reschedule_context" in captured
