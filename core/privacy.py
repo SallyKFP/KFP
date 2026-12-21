@@ -6,6 +6,7 @@ text may be sent to the model. The separate token map remains backend data.
 
 import hashlib
 import json
+import logging
 import os
 import re
 import threading
@@ -16,6 +17,8 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import lru_cache
 from datetime import datetime
+
+logger = logging.getLogger(__name__)
 
 TTL_SECONDS = 7 * 24 * 60 * 60
 TOKEN = re.compile(r"<PII_[A-Z_]+_[0-9a-f]{32}>")
@@ -77,10 +80,11 @@ _STOP_NAME = re.compile(
 )
 _NAME_LABEL = re.compile(
     rf"(?:\b(?:patient|child|son|daughter|parent(?:/guardian)?|guardian)"
-    rf"(?:'s|’s)?(?:\s+full)?(?:\s+name)?\s*(?::|\bis\b)\s*"
+    rf"(?:'s|’s)?(?:\s+full)?(?:\s+name)?\s*(?::|=|[-–—](?=\s)|\bis\b)\s*"
     rf"|\b(?:my|our)\s+(?:child|son|daughter)(?:'s|’s)?\s+(?:full\s+)?name\s+is\s+"
     rf"|\bmy\s+(?:full\s+)?name\s+is\s+|\b(?:I am|I'm|I’m)\s+"
-    rf"|\b(?:referral|referring (?:doctor|person)|referred by|doctor|dr\.)\s*(?::|is)?\s+)"
+    rf"|\b(?:refer{{1,2}}(?:al|er)(?:\s+(?:doctor|person|name))?|referring (?:doctor|person)|referred (?:to us )?by|doctor|dr\.)"
+    rf"\s*(?::|=|[-–—]|\bis\b)?\s+)"
     rf"(?:Dr\.?\s+)?(?P<value>{_NAME})", re.I,
 )
 _NAME_STATEMENT = re.compile(
@@ -378,6 +382,23 @@ class PreparedRequest:
 
         # Restore JSON string values through the JSON encoder, never string-splice
         # a name/observation into JSON syntax. Reject malformed or invented tokens.
+        # Safety net: the model can only have seen plain text if the patient's message
+        # held it (the model never sees anything else), so a plain-text name that appears
+        # verbatim in the conversation is real patient data, not an invention. Keep it
+        # instead of rejecting the whole reply. Anything not in the conversation is still
+        # dropped or rejected below.
+        seen = "\n".join(
+            m["content"] for m in self.messages
+            if isinstance(m.get("content"), str)
+        ).casefold()
+
+        def seen_in_conversation(value) -> bool:
+            if not isinstance(value, str) or TOKEN_LIKE.search(value):
+                return False
+            name = re.sub(r"^Dr\.?\s+", "", value.strip(), flags=re.I)
+            return (len(name) >= 2 and name.casefold() not in _NOT_NAMES
+                    and not _is_blank_field(name) and name.casefold() in seen)
+
         def restore_text(value):
             restored = TOKEN_LIKE.sub(replace, value)
             return restored
@@ -393,6 +414,9 @@ class PreparedRequest:
                 if key not in data:
                     continue
                 value = data[key]
+                if key in {"referral_name", "child_name", "parent_name", "patient_name"} and seen_in_conversation(value):
+                    logger.warning("Plain-text name recovered from the conversation")
+                    continue
                 if key == "referral_name" and isinstance(value, str) and value in {"None", "none", "No referral"}:
                     restored[key] = "None"
                     continue
