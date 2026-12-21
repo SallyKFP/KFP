@@ -1498,6 +1498,7 @@ def build_system_prompt(
             "If the patient pushes back on the rescheduling policy at any point, emit only this intent so the app clears the pending reschedule and replies with the handoff message: "
             '{"intent": "rescheduling_handoff"} '
             "Do not emit a booking or modification intent or claim staff have been contacted.",
+            "Appointments start only on the hour (for example 16:00). If the patient asks for a time that is not on the hour, such as 4:30pm, do not emit booking_draft; politely say appointments are on the hour and ask which hour they would like instead. ",
             "For a new date/time for a modified appointment, collect all required details and emit a complete booking_draft JSON before asking for confirmation. Use the same service as the original appointment.",
             "modification_confirmed is ONLY used when there are MULTIPLE appointments and the user chooses which one to modify:",
             '{"intent": "modification_confirmed", "event_index": <appointment number>}',
