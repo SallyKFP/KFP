@@ -109,7 +109,7 @@ _PRIVATE_LINE = re.compile(
 _ADDRESS = re.compile(r"\b(?:my|our|home|residential|mailing)\s+address\s*(?:is|:|=)?\s*(?P<value>[\w#][^;?\n]*)", re.I)
 _TITLE_NAMES = re.compile(r" - (?P<child>[^\n()|]+) \((?P<parent>[^\n()]+)\)")
 _CHINESE_NAME = re.compile(r"(?:我叫|姓名[：:]?|孩子(?:的)?名字(?:是)?[：:]?)\s*(?P<value>[\u3400-\u9fff·]{2,8})")
-_NOT_NAMES = {"none", "no", "no referral", "yes", "singapore", "initial evaluation", "follow-up intervention"}
+_NOT_NAMES = {"none", "no", "nil", "n/a", "no referral", "no referrer", "not referred", "self referral", "self-referred", "yes", "singapore", "initial evaluation", "follow-up intervention"}
 _NOT_NAME_STARTS = {
     "has", "have", "is", "was", "can", "cannot", "needs", "need", "would", "wants",
     "want", "with", "aged", "age", "born", "will", "who", "for", "to", "and", "of",
@@ -478,6 +478,11 @@ def _answer_spans(text: str, previous: list[dict]) -> list[tuple[int, int, str]]
         return []
     name_question = re.search(
         r"(?:what|provide|share|tell).{0,50}(?:full name|child.?s name|patient.?s name)\??\s*$",
+        question, re.I,
+    ) or re.search(
+        # A bare reply to a question about the referrer ("Who referred you?",
+        # "the referring doctor's name") is a name, or "None".
+        r"\breferr(?:al|ed|ing)\b[^?\n]{0,80}\?[^?\n]{0,60}$|\bwho referred\b",
         question, re.I,
     )
     if (name_question and re.fullmatch(_NAME, text.strip())

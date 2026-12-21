@@ -502,3 +502,19 @@ def test_checklist_no_referral_and_bullet_questions_are_handled():
 def test_checklist_rule_ignores_non_checklist_replies():
     safe = _sanitize_with_checklist("How can I help?", "1. hello\n2. there")
     assert safe == "1. hello\n2. there"
+
+
+@pytest.mark.parametrize("question", [
+    "Who is the referring doctor? Please reply with the name, or None.",
+    "What is the referring person's name, if any?",
+    "Who referred you to us?",
+])
+def test_bare_reply_to_a_referral_question_is_hidden_as_a_name(question):
+    safe = _sanitize_with_checklist(question, "Kaiser Soze")
+    assert "Kaiser Soze" not in safe
+
+
+@pytest.mark.parametrize("reply", ["None", "No referral", "nil"])
+def test_no_referral_replies_stay_readable(reply):
+    safe = _sanitize_with_checklist("Who is the referring doctor? Reply None if no referral.", reply)
+    assert safe == reply
