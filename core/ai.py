@@ -1897,7 +1897,37 @@ def get_ai_response(
         return BirthDateClarification.response
     except (PrivacyError, ValueError) as exc:
         _log_privacy_rejection(getattr(exc, "reason", "malformed_json"), getattr(exc, "field", None), getattr(exc, "shape", None))
-        return PRIVACY_UNAVAILABLE
+        if getattr(exc, "reason", None) != "field_not_a_reference":
+            return PRIVACY_UNAVAILABLE
+        # The model wrote a real name/date/phone where a reference token belongs
+        # (typically on the patient's "yes"). Ask once more before giving up.
+        logger.warning("Retrying model reply with a privacy reference reminder")
+        retry = get_client().messages.create(
+            model=model,
+            max_tokens=RETRY_MAX_TOKENS,
+            system=prepared.system + (
+                "\nYour previous reply put plain text in a name, date of birth or phone "
+                "field of the JSON intent. Every such field must be the exact <PII_...> "
+                "reference token copied from the conversation, never the plain value. "
+                "Reply again with the same intent, using those tokens."
+            ),
+            messages=prepared.messages,
+        )
+        retry_text = next(
+            (
+                block.text
+                for block in retry.content
+                if getattr(block, "type", "text") == "text" and block.text.strip()
+            ),
+            "",
+        ).strip()
+        try:
+            answer = prepared.restore(retry_text)
+        except BirthDateClarification:
+            return BirthDateClarification.response
+        except (PrivacyError, ValueError) as retry_exc:
+            _log_privacy_rejection(getattr(retry_exc, "reason", "malformed_json"), getattr(retry_exc, "field", None), getattr(retry_exc, "shape", None))
+            return PRIVACY_UNAVAILABLE
     suggestion_request = booking_enabled and _is_appointment_suggestion_request(user_message, history)
     safe_suggestion = _safe_appointment_suggestion_response(answer) if suggestion_request else answer
     if suggestion_request and safe_suggestion is None:
