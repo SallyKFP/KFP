@@ -458,3 +458,26 @@ def test_invented_referral_in_booking_draft_is_dropped_but_none_is_kept():
     assert json.loads(out[out.index("{"):])["referral_name"] == "None"
     with pytest.raises(privacy.PrivacyError):
         result.restore(json.dumps({"intent": "booking_draft", "referral_name": "<PII_PERSON_" + "a" * 32 + ">"}))
+
+
+def test_plain_text_name_is_retried_once_with_reference_tokens(monkeypatch):
+    secret = "Zotac Lim"
+    result = prepare(f"Her name is {secret}")
+    token = next(k for k, v in result._values.items() if v["kind"] == "PERSON")
+    replies = iter([
+        '{"intent": "booking_summary", "child_name": "%s"}' % secret,
+        '{"intent": "booking_summary", "child_name": "%s"}' % token,
+    ])
+    systems = []
+
+    def create(**kwargs):
+        systems.append(kwargs["system"])
+        return SimpleNamespace(
+            content=[SimpleNamespace(type="text", text=next(replies))], stop_reason="end_turn")
+
+    monkeypatch.setattr("core.ai.prepare_request", lambda *a, **k: result)
+    monkeypatch.setattr("core.ai.get_client", lambda: SimpleNamespace(messages=SimpleNamespace(create=create)))
+    answer = get_ai_response("Her name is " + secret, [], CONFIG, "Consultant Serena works at 30 Orange Grove Road.")
+    assert answer != privacy.PRIVACY_UNAVAILABLE
+    assert secret in answer
+    assert len(systems) == 2 and "reference token" in systems[1]
