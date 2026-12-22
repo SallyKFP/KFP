@@ -1909,7 +1909,9 @@ def get_ai_response(
                 "\nYour previous reply put plain text in a name, date of birth or phone "
                 "field of the JSON intent. Every such field must be the exact <PII_...> "
                 "reference token copied from the conversation, never the plain value. "
-                "Reply again with the same intent, using those tokens."
+                "Reply again with the same intent, using those tokens. If a name has no "
+                "reference token, keep it exactly as written in the conversation; "
+                "never leave out a detail the patient already gave."
             ),
             messages=prepared.messages,
         )

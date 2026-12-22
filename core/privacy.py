@@ -102,6 +102,8 @@ _DOB = re.compile(
 )
 _DOB_FALLBACK = re.compile(
     r"\b(?:dob|date of birth|birth\s*date|birthday|born)\s*(?::|is|on|was|=)?\s*"
+    # The next numbered checklist item ("\n5. ...") is not a birth date.
+    r"(?:(?<!\n)|(?!\d{1,2}[.)][ \t]))"
     r"(?P<value>(?:\d|Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
     r"Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
     r"[^,;\n]{0,44})", re.I,
@@ -114,6 +116,7 @@ _ADDRESS = re.compile(r"\b(?:my|our|home|residential|mailing)\s+address\s*(?:is|
 _TITLE_NAMES = re.compile(r" - (?P<child>[^\n()|]+) \((?P<parent>[^\n()]+)\)")
 _CHINESE_NAME = re.compile(r"(?:我叫|姓名[：:]?|孩子(?:的)?名字(?:是)?[：:]?)\s*(?P<value>[\u3400-\u9fff·]{2,8})")
 _NOT_NAMES = {"none", "no", "no referral", "yes", "singapore", "initial evaluation", "follow-up intervention"}
+_NO_REFERRER = {"nobody", "nil", "n/a", "na", "nope", "not applicable"}
 _NOT_NAME_STARTS = {
     "has", "have", "is", "was", "can", "cannot", "needs", "need", "would", "wants",
     "want", "with", "aged", "age", "born", "will", "who", "for", "to", "and", "of",
@@ -220,6 +223,10 @@ class LocalDetector:
                 continue
             kind = "PERSON" if result.entity_type == "LOCAL_NAME" else result.entity_type
             if kind == "PERSON":
+                value = value.split("\n")[0].rstrip()
+                result.end = result.start + len(value)
+                if value.casefold() in _NO_REFERRER:  # "nil" is an answer, not a name.
+                    continue
                 stop = _STOP_NAME.search(value)
                 if stop:
                     result.end = result.start + stop.start()
@@ -493,8 +500,51 @@ def warm_privacy(config: dict, knowledge: str) -> None:
         raise PrivacyError() from None
 
 
+_LIST_ITEM = re.compile(r"(?m)^[ \t]*(?:(?P<number>\d{1,2})[.)]|[-•*])[ \t]+(?P<body>[^\n]+)")
+
+
+def _checklist_spans(text: str, previous: list[dict]) -> list[tuple[int, int, str]]:
+    """Capture names given by number in reply to a checklist ("7. Jane Tan").
+
+    NLP misses or half-captures many names, and the model cannot book a name it was
+    not given a reference for, so the matching question decides what the answer is.
+    """
+    answers = [m for m in _LIST_ITEM.finditer(text) if m.group("number")]
+    if len(answers) < 2:
+        return []
+    for message in reversed(previous[-4:]):
+        if message["role"] not in {"assistant", "staff"}:
+            continue
+        items = list(_LIST_ITEM.finditer(message["content"]))
+        if len(items) >= 3:
+            # Pair by printed number; bullets have none, so count them.
+            questions = {int(m.group("number") or position): m.group("body")
+                         for position, m in enumerate(items, 1)}
+            break
+    else:
+        return []
+    spans = []
+    for answer in answers:
+        question = questions.get(int(answer.group("number")), "")
+        if not re.search(r"\breferr|\b(?:patient|child|parent|guardian)\b.{0,20}\bname\b", question, re.I):
+            continue
+        body = answer.group("body")
+        lead = re.match(r"\s*(?:Dr\.?\s+)?", body, re.I).end()
+        # Leave a relationship or note after the name readable ("Mei Tan - mum").
+        name = re.split(r"\s+[-–—]\s+|\s*[(,;]", body[lead:])[0].rstrip(" .!")
+        if (re.fullmatch(_NAME, name) and name.casefold() not in _NOT_NAMES | _NO_REFERRER
+                and name.split()[0].casefold() not in _NOT_NAME_STARTS | _NO_REFERRER | {
+                    "no", "none", "yes", "self", "same", "there", "don't", "don’t"}):
+            start = answer.start("body") + lead
+            spans.append((start, start + len(name), "PERSON"))
+    return spans
+
+
 def _answer_spans(text: str, previous: list[dict]) -> list[tuple[int, int, str]]:
     """Capture short answers to a specific name/DOB question without using the LLM."""
+    listed = _checklist_spans(text, previous)
+    if listed:
+        return listed
     if not previous or previous[-1]["role"] not in {"assistant", "staff"}:
         return []
     question = previous[-1]["content"]
@@ -517,7 +567,7 @@ def _answer_spans(text: str, previous: list[dict]) -> list[tuple[int, int, str]]
             r"(?:Dr\.?\s+)?", stripped, re.I)
         name = stripped[lead.end():]
         if (name and re.fullmatch(_NAME, name) and name.casefold() not in _NOT_NAMES
-                and name.casefold() not in {"nobody", "nil", "n/a", "na", "nope", "not applicable"}
+                and name.casefold() not in _NO_REFERRER
                 and name.split()[0].casefold() not in _NOT_NAME_STARTS):
             offset = len(text) - len(text.lstrip()) + lead.end()
             return [(offset, offset + len(name), "PERSON")]
@@ -547,10 +597,12 @@ def sanitize_message(content: str, *, role: str, scope: str, previous: list[dict
         contextual = contextual_spans(content)
         if role == "assistant" and content.startswith("Hi, I'm Sally from "):
             contextual = [s for s in contextual if s[0] > content.find(".")]
-        if role == "user":
-            contextual += _answer_spans(content, previous)
+        answered = _answer_spans(content, previous) if role == "user" else []
+        contextual += answered
+        # A name taken from the answer wins over a partial or overrunning NLP guess.
         general = [s for s in detector.spans(content)
-                   if not any(a <= s[0] and s[1] <= b for a, b in public)]
+                   if not any(a <= s[0] and s[1] <= b for a, b in public)
+                   and not any(s[0] < b and s[1] > a for a, b, _ in answered)]
         with get_mapping_store().session(scope) as values:
             if scope.startswith("whatsapp:"):
                 phone = scope.split(":", 1)[1]
