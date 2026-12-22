@@ -248,7 +248,7 @@ def test_calendar_names_are_redacted_without_relying_on_ner(monkeypatch):
     result = prepare("Zqv Xrpl and Vvv Qqq are asking about the appointment referred by Rrr Ddd.")
     assert "Zqv Xrpl" not in result.messages[0]["content"]
     assert "Vvv Qqq" not in result.messages[0]["content"]
-    assert "Rrr Ddd" not in result.messages[0]["content"]
+    assert "Rrr Ddd" in result.messages[0]["content"]  # the referrer is not private
 
 
 def test_warmup_prepares_real_engines_and_first_message_only_analyzes_its_own_text(mocker, isolated_store):
@@ -550,10 +550,11 @@ def test_numbered_checklist_answers_are_tokenised_as_whole_names():
     ], scope="whatsapp:6591234567", config={}, knowledge="")
     safe = prepared.messages[-1]["content"]
     intent = {"intent": "booking_draft"}
-    for key, value in (("child_name", "Alex tan Wei en"), ("parent_name", "Mei tan li hua"),
-                       ("referral_name", "Jane tan")):
+    for key, value in (("child_name", "Alex tan Wei en"), ("parent_name", "Mei tan li hua")):
         assert value not in safe
         intent[key] = token_for(prepared, value)
+    assert "7. Jane tan\n" in safe
+    intent["referral_name"] = "Jane tan"
     assert " - mum\n6. yes\n" in safe
 
     restored, _ = extract_booking_intent(prepared.restore(json.dumps(intent)))
@@ -573,3 +574,18 @@ def test_numbered_no_referral_answer_is_not_mistaken_for_a_name(answer):
 
     assert safe.endswith(f"3. {answer}")
     assert "tan" not in safe
+
+
+@pytest.mark.parametrize("message,history", [
+    ("Referring doctor: Jane Tan", []),
+    ("We were referred by Dr Jane Tan", []),
+    ("Jane Tan", [{"role": "assistant", "content": "Who is the referring doctor?"}]),
+])
+def test_referrer_stays_readable_in_later_messages_too(message, history):
+    first = prepare(message, history=history)
+    assert "Jane Tan" in first.messages[-1]["content"]
+
+    later = prepare("Please book with Jane Tan as before", history=first.messages)
+
+    assert all("PII_PERSON" not in m["content"] for m in later.messages if "Tan" in m["content"])
+    assert "Jane Tan" in later.messages[-1]["content"]
