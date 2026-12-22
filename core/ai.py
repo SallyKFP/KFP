@@ -1906,10 +1906,12 @@ def get_ai_response(
             model=model,
             max_tokens=RETRY_MAX_TOKENS,
             system=prepared.system + (
-                "\nYour previous reply put plain text in a name, date of birth or phone "
-                "field of the JSON intent. Every such field must be the exact <PII_...> "
+                "\nYour previous reply put plain text in a patient or parent name, date of "
+                "birth or phone field of the JSON intent. Every such field must be the exact <PII_...> "
                 "reference token copied from the conversation, never the plain value. "
-                "Reply again with the same intent, using those tokens."
+                "Reply again with the same intent, using those tokens. If a name has no "
+                "reference token, and for referral_name, keep the text exactly as written; "
+                "never leave out a detail the patient already gave."
             ),
             messages=prepared.messages,
         )
