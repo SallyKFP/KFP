@@ -712,3 +712,15 @@ def test_template_parameter_counts_follow_template_variables():
     deadline = datetime(2026, 12, 11, 10, 0)
     assert len(format_reminder_template_parameters(event, "Dr Lee")) == 3
     assert len(format_reminder_template_parameters(event, "Dr Lee", deadline)) == 4
+
+
+def test_template_note_is_not_a_booking_question():
+    from core.confirmation import awaiting_booking_information
+    from core.main import CANCELLATION_HISTORY_NOTE, REMINDER_HISTORY_NOTE
+
+    for note in (REMINDER_HISTORY_NOTE, CANCELLATION_HISTORY_NOTE):
+        history = [
+            {"role": "assistant", "content": "Which patient is the booking for?"},
+            {"role": "assistant", "content": note},
+        ]
+        assert not awaiting_booking_information(history)

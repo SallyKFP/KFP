@@ -204,6 +204,19 @@ class PendingBookings:
                 timer.cancel()
 
 
+REFERRAL_QUESTION = (
+    "Thanks. Who is the referring doctor or professional for this patient? "
+    "If there is no referral, just say so."
+)
+
+
+def patient_facing_error(message: str) -> str:
+    """Turn an internal field-validation error into a question the patient can answer."""
+    if message == "Please provide a valid Referral.":
+        return REFERRAL_QUESTION
+    return message
+
+
 def validate_details(details: dict, *, timezone: str = "UTC") -> dict[str, str]:
     result = {}
     follow_up = is_follow_up_service(details.get("service"))

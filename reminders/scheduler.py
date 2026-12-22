@@ -483,6 +483,7 @@ async def send_reminders(
     wa_client,
     should_send=None,
     schedule_followup: Callable[[str, dict, str], None] | None = None,
+    record_sent: Callable[[str], None] | None = None,
 ) -> int:
     """
     Query Calendar for events two local calendar days ahead and send WhatsApp reminders.
@@ -541,6 +542,8 @@ async def send_reminders(
                 template["language_code"],
                 parameters,
             )
+            if record_sent is not None:
+                record_sent(phone)
             _mark_reminder_sent(
                 calendar_service,
                 calendar_id,

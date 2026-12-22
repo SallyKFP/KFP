@@ -1,3 +1,5 @@
+import asyncio
+import time
 import os
 import json
 import hashlib
@@ -457,6 +459,7 @@ def test_reminder_endpoint_sends_only_whatsapp_reminders(mocker, monkeypatch):
         mocker.ANY,
         should_send=mocker.ANY,
         schedule_followup=mocker.ANY,
+        record_sent=mocker.ANY,
     )
 
 
@@ -3191,6 +3194,171 @@ def test_failed_processing_lets_the_provider_retry_through(mocker, monkeypatch):
     first = failing_client.post("/webhook", content=_whatsapp_text_body())
     retry = failing_client.post("/webhook", content=_whatsapp_text_body())
 
-    assert first.status_code == 500
+    # The reply runs after the 200 is sent, so a failure is logged and not retried
+    # by the provider; the message id is forgotten so a later redelivery still works.
+    assert first.status_code == 200
     assert retry.status_code == 200
     assert process.await_count == 2
+
+
+def _whatsapp_text_body_sent(seconds_ago: int):
+    payload = json.loads(_whatsapp_text_body())
+    message = payload["entry"][0]["changes"][0]["value"]["messages"][0]
+    message["timestamp"] = str(int(time.time()) - seconds_ago)
+    return json.dumps(payload)
+
+
+def test_whatsapp_reply_is_scheduled_after_the_response(mocker, monkeypatch):
+    from fastapi import BackgroundTasks
+    from core.main import _receive_whatsapp_message
+
+    monkeypatch.setattr("core.main._dashboard_store", None)
+    monkeypatch.setattr("core.main._sally_should_reply", mocker.AsyncMock(return_value=True))
+    answer = mocker.patch("core.main._answer_whatsapp_message", new_callable=mocker.AsyncMock)
+    tasks = BackgroundTasks()
+    message = json.loads(_whatsapp_text_body())["entry"][0]["changes"][0]["value"]["messages"][0]
+
+    asyncio.run(_receive_whatsapp_message({}, message, tasks))
+
+    assert len(tasks.tasks) == 1
+    answer.assert_not_awaited()
+
+
+def test_whatsapp_message_older_than_ten_minutes_is_saved_not_answered(mocker, monkeypatch):
+    monkeypatch.setattr("core.main.validate_webhook_signature", lambda *args: True)
+    monkeypatch.setattr("core.main._dashboard_store", None)
+    monkeypatch.setattr("core.main._sally_should_reply", mocker.AsyncMock(return_value=True))
+    process = mocker.AsyncMock(return_value=None)
+    monkeypatch.setattr("core.main._process_message", process)
+    history = mocker.MagicMock()
+    monkeypatch.setattr("core.main.HISTORY", history)
+
+    response = client.post("/webhook", content=_whatsapp_text_body_sent(11 * 60))
+
+    assert response.status_code == 200
+    process.assert_not_awaited()
+    history.add.assert_called_once_with(
+        "15551234567", "user", "I need help from a consultant", message_id="wamid.test-message"
+    )
+
+
+def test_whatsapp_recent_message_is_answered(mocker, monkeypatch):
+    monkeypatch.setattr("core.main.validate_webhook_signature", lambda *args: True)
+    monkeypatch.setattr("core.main._dashboard_store", None)
+    monkeypatch.setattr("core.main._sally_should_reply", mocker.AsyncMock(return_value=True))
+    process = mocker.AsyncMock(return_value=None)
+    monkeypatch.setattr("core.main._process_message", process)
+
+    response = client.post("/webhook", content=_whatsapp_text_body_sent(60))
+
+    assert response.status_code == 200
+    process.assert_awaited_once()
+
+
+def test_message_dedupe_lasts_a_week():
+    from core.main import MESSAGE_DEDUPE_TTL
+
+    assert MESSAGE_DEDUPE_TTL == 7 * 24 * 60 * 60
+
+
+def test_modification_already_shown_only_after_appointment_displayed(mocker):
+    from core.main import _modification_already_shown
+
+    get = mocker.patch("core.main._get_pending_modification")
+    get.return_value = {"appointment_shown": True}
+    assert _modification_already_shown("65") is True
+    get.return_value = {"appointment_shown": True, "awaiting_mc_confirmation": True}
+    assert _modification_already_shown("65") is False
+    get.return_value = {}
+    assert _modification_already_shown("65") is False
+    get.return_value = None
+    assert _modification_already_shown("65") is False
+
+
+@pytest.mark.asyncio
+async def test_modification_request_marks_appointment_shown(mocker):
+    from core.main import _start_modification_for_event
+
+    mocker.patch("core.main.HISTORY.add")
+    mocker.patch("core.main._modification_requires_mc", return_value=False)
+    save = mocker.patch("core.main._save_pending_modification")
+    mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
+    event = {"summary": "S", "date": "Monday", "time": "16:00"}
+    await _start_modification_for_event("65", event, "ok")
+    assert save.call_args.args[1]["appointment_shown"] is True
+
+
+@pytest.mark.asyncio
+async def test_pending_reschedule_state_is_passed_to_model(mocker):
+    import core.main as m
+
+    captured = {}
+
+    def fake_ai(*a, **kw):
+        captured.update(kw)
+        return "Which hour would you like?"
+
+    mocker.patch("core.main.get_ai_response", side_effect=fake_ai)
+    mocker.patch("core.main._get_pending_modification",
+                 return_value={"appointment_shown": True, "summary": "S"})
+    mocker.patch("core.main.HISTORY.add")
+    mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
+    handler = m._process_message
+    await handler("6591234567", "11 January 4:30pm")
+    assert "pending_reschedule_context" in captured
+
+
+def test_requested_slot_validates_and_flags_half_hours():
+    from core.main import _requested_slot, _requested_slot_text
+
+    assert _requested_slot({"requested_date": "2027-01-12", "requested_time": "15:00"}) == {
+        "requested_date": "2027-01-12", "requested_time": "15:00"}
+    assert _requested_slot({"requested_date": "tomorrow", "requested_time": "3pm"}) == {}
+    event = {"requested_date": "2027-01-11", "requested_time": "16:30"}
+    text = _requested_slot_text(event)
+    assert "only on the hour" in text and "requested_time" not in event
+    on_hour = {"requested_date": "2027-01-12", "requested_time": "15:00"}
+    assert "2027-01-12 at 15:00" in _requested_slot_text(on_hour)
+    assert _requested_slot_text({}) == ""
+
+
+@pytest.mark.asyncio
+async def test_modification_request_keeps_date_given_in_first_message(mocker):
+    from core.main import _start_modification_for_event
+
+    mocker.patch("core.main.HISTORY.add")
+    mocker.patch("core.main._modification_requires_mc", return_value=False)
+    mocker.patch("core.main._save_pending_modification")
+    send = mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
+    event = {"summary": "S", "date": "Monday", "time": "16:00"}
+    await _start_modification_for_event(
+        "65", event, "ok",
+        requested_slot={"requested_date": "2027-01-12", "requested_time": "15:00"},
+    )
+    assert "You asked for 2027-01-12 at 15:00" in send.call_args.args[1]
+    assert "What new date and time" not in send.call_args.args[1]
+
+
+@pytest.mark.asyncio
+async def test_repeated_lookup_is_retried_once_for_a_booking_draft(mocker):
+    import core.main as m
+
+    calls = []
+
+    def fake_ai(*a, **kw):
+        calls.append(kw)
+        if len(calls) == 1:
+            return 'Sure.\n{"intent": "modification_request"}'
+        return "Which hour would you like?"
+
+    mocker.patch("core.main.get_ai_response", side_effect=fake_ai)
+    mocker.patch("core.main._get_pending_modification",
+                 return_value={"appointment_shown": True, "summary": "S"})
+    lookup = mocker.patch("core.main._handle_modification_request", new_callable=mocker.AsyncMock)
+    mocker.patch("core.main.HISTORY.add")
+    send = mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
+    await m._process_message("6591234567", "11 January 4:30pm")
+    assert len(calls) == 2
+    assert "wrongly repeated" in calls[1]["pending_reschedule_context"]
+    lookup.assert_not_called()
+    assert send.call_args.args[1] == "Which hour would you like?"

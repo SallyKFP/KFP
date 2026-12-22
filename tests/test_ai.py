@@ -1672,27 +1672,47 @@ def test_get_ai_response_uses_history_to_control_greeting(monkeypatch):
     assert "Begin with exactly: 'Hi, I'm Sally from Kids Focus Physiotherapy.'" not in prompts[1]
 
 
-def test_booking_prompt_trusts_follow_up_choice_and_minimizes_intake():
-    prompt = build_system_prompt(
+def test_returning_patient_context_is_deidentified_before_model_request(monkeypatch):
+    from core import privacy
+
+    calls = []
+
+    class FakeMessages:
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            return SimpleNamespace(content=[SimpleNamespace(type="text", text="Reply")])
+
+    monkeypatch.setattr(
+        "core.ai.get_client",
+        lambda: SimpleNamespace(messages=FakeMessages()),
+    )
+    privacy.remember_calendar_events("whatsapp:6591234567", [{
+        "patient_name": "Jane Child",
+        "parent_name": "Alex Parent",
+        "booking_phone": "+6591234567",
+    }])
+
+    get_ai_response(
+        "I'd like to book another appointment.",
+        [],
         {
             "client": {"name": "Kids Focus Physiotherapy", "timezone": "Asia/Singapore"},
             "modules": {"booking": True},
-            "booking": {
-                "services": [
-                    {"name": "Initial evaluation", "price": 300, "duration_minutes": 60},
-                    {"name": "Follow-up intervention", "price": 280, "duration_minutes": 60},
-                ],
-            },
+            "booking": {"services": [], "locations": []},
         },
         "",
+        whatsapp_phone="6591234567",
+        returning_patient_context=(
+            "Patient: Jane Child\nParent/guardian: Alex Parent\n"
+            "Recorded patient age range: Child (0-12)"
+        ),
     )
 
-    assert "Trust the patient's answer" in prompt
-    assert "do not search past appointments, ask for proof of a prior visit" in prompt
-    assert "Do not ask for or include DOB, age range, or referral details for a follow-up" in prompt
-    assert "confirm the booking contact number before checking availability" in prompt
-    assert "- Initial evaluation: SGD" not in prompt
-    assert "- Follow-up intervention: SGD" not in prompt
+    payload = calls[0]["system"] + json.dumps(calls[0]["messages"])
+    assert "Jane Child" not in payload
+    assert "Alex Parent" not in payload
+    assert "<PII_PERSON_" in payload
+    assert "Child (0-12)" in payload
 
 
 def test_prompt_routes_child_condition_questions_to_appointment_faq():
@@ -1800,7 +1820,7 @@ def test_build_system_prompt_with_booking_and_no_configured_days():
     assert '"weekdays":["tuesday"],"exact_time":"14:00"' in prompt
     assert "the objects are OR alternatives" in prompt
     assert "retain these preferences across follow-up answers unless they change them" in prompt
-    assert "For a general live-availability enquiry that is not a booking request" in prompt
+    assert "do not list or suggest times until all of these have been provided" in prompt
     assert "Use ONLY these dates" not in prompt
 
 

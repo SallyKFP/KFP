@@ -458,3 +458,74 @@ def test_invented_referral_in_booking_draft_is_dropped_but_none_is_kept():
     assert json.loads(out[out.index("{"):])["referral_name"] == "None"
     with pytest.raises(privacy.PrivacyError):
         result.restore(json.dumps({"intent": "booking_draft", "referral_name": "<PII_PERSON_" + "a" * 32 + ">"}))
+
+
+def test_plain_text_name_is_retried_once_with_reference_tokens(monkeypatch):
+    secret = "Zotac Lim"
+    result = prepare(f"Her name is {secret}")
+    token = next(k for k, v in result._values.items() if v["kind"] == "PERSON")
+    replies = iter([
+        '{"intent": "booking_summary", "child_name": "%s"}' % secret,
+        '{"intent": "booking_summary", "child_name": "%s"}' % token,
+    ])
+    systems = []
+
+    def create(**kwargs):
+        systems.append(kwargs["system"])
+        return SimpleNamespace(
+            content=[SimpleNamespace(type="text", text=next(replies))], stop_reason="end_turn")
+
+    monkeypatch.setattr("core.ai.prepare_request", lambda *a, **k: result)
+    monkeypatch.setattr("core.ai.get_client", lambda: SimpleNamespace(messages=SimpleNamespace(create=create)))
+    answer = get_ai_response("Her name is " + secret, [], CONFIG, "Consultant Serena works at 30 Orange Grove Road.")
+    assert answer != privacy.PRIVACY_UNAVAILABLE
+    assert secret in answer
+    assert len(systems) == 2 and "reference token" in systems[1]
+
+
+_REFERRAL_Q = [{"role": "assistant", "content": "Is there a referring doctor or other professional for this patient, or is there no referral?"}]
+
+
+@pytest.mark.parametrize("answer,name", [
+    ("Kaiser Soze", "Kaiser Soze"),
+    ("Dr Tan", "Tan"),
+    ("it's Kaiser Soze.", "Kaiser Soze"),
+])
+def test_bare_referral_answer_is_tokenised(answer, name):
+    spans = privacy._answer_spans(answer, _REFERRAL_Q)
+    assert [answer[a:b] for a, b, _ in spans] == [name]
+
+
+@pytest.mark.parametrize("answer", ["No referral", "none", "no", "Nobody"])
+def test_no_referral_answer_is_not_a_name(answer):
+    assert privacy._answer_spans(answer, _REFERRAL_Q) == []
+
+
+def test_referral_validation_error_becomes_a_question():
+    from core.pending_booking import patient_facing_error
+    assert "referring doctor" in patient_facing_error("Please provide a valid Referral.")
+    assert patient_facing_error("Please provide a valid Patient DOB.") == "Please provide a valid Patient DOB."
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("Patient name: Wei Ming Tan\nparent name: Mary Tan\nReferral - Kaiser Soze", ["Wei Ming Tan", "Mary Tan", "Kaiser Soze"]),
+    ("Patient - Wei Ming Tan\nParent - Mary Tan\nReferal: Kaiser Soze", ["Wei Ming Tan", "Mary Tan", "Kaiser Soze"]),
+    ("Patient name = Wei Ming Tan\nReferrer: Dr Lee", ["Wei Ming Tan", "Lee"]),
+    ("Patient name: Wei Ming Tan\nReferral: none", ["Wei Ming Tan"]),
+])
+def test_label_variants_are_detected(text, expected):
+    assert [text[a:b] for a, b, _ in privacy.contextual_spans(text)] == expected
+
+
+def test_plain_referral_seen_in_conversation_is_kept_not_rejected():
+    prepared = privacy.PreparedRequest(
+        "", [{"role": "user", "content": "the doctor is Kaiser Soze"}], {})
+    out = prepared.restore('{"intent": "booking_draft", "referral_name": "Kaiser Soze"}')
+    assert json.loads(out)["referral_name"] == "Kaiser Soze"
+
+
+def test_plain_referral_not_in_conversation_is_still_dropped():
+    prepared = privacy.PreparedRequest(
+        "", [{"role": "user", "content": "hello"}], {})
+    out = prepared.restore('{"intent": "booking_draft", "referral_name": "Made Up"}')
+    assert "referral_name" not in json.loads(out)

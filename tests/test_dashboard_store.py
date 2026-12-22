@@ -230,6 +230,28 @@ def test_handover_acknowledgement_rejects_stale_warning(mocker):
     assert context.__exit__.call_args.args[0] is ContextGapError
 
 
+def test_handover_acknowledgement_ignores_database_sort_order(mocker):
+    context = mocker.patch("core.dashboard_store.psycopg.connect").return_value
+    conn = context.__enter__.return_value
+    # A locale-collated database returns mixed-case ids in a different order than
+    # Python's sorted().
+    from_database = [("wamid.HBgLnjU5Aa",), ("wamid.HBgLNjU5Aa",), ("wamid.HBgLNjU5BB",)]
+    conn.execute.side_effect = [
+        mocker.Mock(),
+        mocker.Mock(fetchall=mocker.Mock(return_value=from_database)),
+        mocker.Mock(),
+    ]
+    mark_gap = mocker.Mock()
+
+    DashboardStore("postgresql://unused").acknowledge_handover_gaps(
+        "6591234567",
+        ["wamid.HBgLNjU5Aa", "wamid.HBgLNjU5BB", "wamid.HBgLnjU5Aa"],
+        mark_gap,
+    )
+
+    mark_gap.assert_called_once()
+
+
 def test_handover_acknowledgement_does_not_clear_gap_when_marker_fails(mocker):
     context = mocker.patch("core.dashboard_store.psycopg.connect").return_value
     conn = context.__enter__.return_value
