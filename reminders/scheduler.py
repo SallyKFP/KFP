@@ -470,7 +470,11 @@ async def run_attendance_sync(
     while True:
         try:
             for calendar_id, _ in _calendars(config):
-                sync_appointment_attendance(calendar_service, calendar_id, timezone)
+                # Blocking Google calls must not run on the event loop, or the bot
+                # cannot answer messages while Google is slow.
+                await asyncio.to_thread(
+                    sync_appointment_attendance, calendar_service, calendar_id, timezone
+                )
             await restore()
         except Exception:
             logger.error("Attendance synchronization failed")
