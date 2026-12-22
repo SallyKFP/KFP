@@ -29,6 +29,13 @@ OBSERVATIONS_INSTRUCTION = (
     "prior to the appointment."
 )
 
+
+def is_follow_up_service(service: object) -> bool:
+    return isinstance(service, str) and bool(
+        re.search(r"\bfollow[- ]?up\b", service, re.IGNORECASE)
+    )
+
+
 _GENERAL_ACTIVITY = re.compile(
     r"\b(?:she|he|they|my child|my daughter|my son)\s+"
     r"(?:likes|loves|enjoys|prefers)\s+"
@@ -199,25 +206,29 @@ class PendingBookings:
 
 def validate_details(details: dict, *, timezone: str = "UTC") -> dict[str, str]:
     result = {}
+    follow_up = is_follow_up_service(details.get("service"))
     for key, label in BOOKING_FIELDS:
+        if follow_up and key == "referral_name":
+            continue
         value = details.get(key)
         if not isinstance(value, str) or not value.strip() or "\n" in value or "\r" in value:
             raise ValueError(f"Please provide a valid {label}.")
         result[key] = value.strip()
-    child_dob = details.get("child_dob")
-    patient_age_group = details.get("patient_age_group")
-    if child_dob is not None:
-        if not isinstance(child_dob, str) or not child_dob.strip() or "\n" in child_dob or "\r" in child_dob:
-            raise ValueError("Please provide a valid Patient DOB.")
-        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", child_dob.strip()):
-            raise ValueError("Please provide valid dates (YYYY-MM-DD) and time (HH:MM).")
-        try:
-            result["child_dob"] = date.fromisoformat(child_dob.strip()).isoformat()
-        except ValueError as exc:
-            raise ValueError("Please provide valid dates (YYYY-MM-DD) and time (HH:MM).") from exc
-        validate_patient_dob(result["child_dob"], timezone)
-    else:
-        result["patient_age_group"] = validate_patient_age_group(patient_age_group)
+    if not follow_up:
+        child_dob = details.get("child_dob")
+        patient_age_group = details.get("patient_age_group")
+        if child_dob is not None:
+            if not isinstance(child_dob, str) or not child_dob.strip() or "\n" in child_dob or "\r" in child_dob:
+                raise ValueError("Please provide a valid Patient DOB.")
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", child_dob.strip()):
+                raise ValueError("Please provide valid dates (YYYY-MM-DD) and time (HH:MM).")
+            try:
+                result["child_dob"] = date.fromisoformat(child_dob.strip()).isoformat()
+            except ValueError as exc:
+                raise ValueError("Please provide valid dates (YYYY-MM-DD) and time (HH:MM).") from exc
+            validate_patient_dob(result["child_dob"], timezone)
+        else:
+            result["patient_age_group"] = validate_patient_age_group(patient_age_group)
     booking_phone = details.get("booking_phone")
     if booking_phone is not None:
         if not isinstance(booking_phone, str) or "\n" in booking_phone or "\r" in booking_phone:
@@ -255,15 +266,16 @@ def validate_details(details: dict, *, timezone: str = "UTC") -> dict[str, str]:
 
 def format_summary(details: dict[str, str], proposed_observations: str | None = None) -> str:
     lines = ["Please check these booking details:"]
+    follow_up = is_follow_up_service(details.get("service"))
     for key, label in BOOKING_FIELDS:
+        if follow_up and key == "referral_name":
+            continue
         lines.append(f"- {label}: {details[key]}")
         if key == "child_name":
-            age_detail = (
-                ("Patient DOB", details["child_dob"])
-                if details.get("child_dob")
-                else ("Patient age range", details["patient_age_group"])
-            )
-            lines.append(f"- {age_detail[0]}: {age_detail[1]}")
+            if details.get("child_dob"):
+                lines.append(f"- Patient DOB: {details['child_dob']}")
+            elif details.get("patient_age_group"):
+                lines.append(f"- Patient age range: {details['patient_age_group']}")
     if details.get("booking_phone"):
         lines.append(f"- Booking contact phone: {details['booking_phone']}")
     if details.get("consultant"):

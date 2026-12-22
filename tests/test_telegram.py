@@ -1818,7 +1818,7 @@ def test_create_telegram_booking_checks_availability_and_creates_event(monkeypat
     )
 
     assert "Appointment confirmed" in result
-    assert "SGD 100" in result
+    assert "SGD 100" not in result
     assert "Child Example" in result
     assert "The cancellation policy applies." in result
     assert "maximum of two adults" in result
@@ -1833,6 +1833,47 @@ def test_create_telegram_booking_checks_availability_and_creates_event(monkeypat
     assert calendar.create_event.call_args.kwargs["duration_minutes"] == 60
     assert calendar.create_event.call_args.kwargs["booking_phone"] == "+6591234567"
     assert "location_address" not in calendar.create_event.call_args.kwargs
+
+
+def test_create_telegram_follow_up_booking_omits_dob_and_referral(monkeypatch):
+    timezone = pytz.timezone("Asia/Singapore")
+    booking_date = (datetime.now(timezone) + timedelta(days=2)).date()
+    while booking_date.weekday() >= 5:
+        booking_date += timedelta(days=1)
+    config = {
+        "client": {"timezone": "Asia/Singapore"},
+        "modules": {"booking": True},
+        "booking": {
+            "cancellation_policy": "The cancellation policy applies.",
+            "business_hours": {"start": "09:00", "end": "18:00"},
+            "services": [{"name": "Follow-up intervention", "duration_minutes": 60, "price": 100}],
+            "locations": [{
+                "name": "Main Office",
+                "address": "123 Main Street",
+                "days": [booking_date.strftime("%A").lower()],
+            }],
+        },
+    }
+    calendar = MagicMock()
+    calendar.is_slot_available.return_value = True
+    calendar.has_upcoming_appointment_for_patient.return_value = False
+    monkeypatch.setattr("core.telegram._calendar_client", lambda _config: calendar)
+
+    result = _create_telegram_booking(
+        config,
+        12345,
+        [
+            "Follow-up intervention", booking_date.isoformat(), "10:00", "Child Example",
+            "", "Parent Example", "+6591234567", "", "yes", "Main Office", "",
+        ],
+    )
+
+    assert "Appointment confirmed" in result
+    assert "Child Example" in result
+    assert "SGD 100" not in result
+    calendar.create_event.assert_called_once()
+    assert calendar.create_event.call_args.kwargs["patient_age_group"] == ""
+    assert calendar.create_event.call_args.kwargs["referral_name"] == ""
 
 
 def test_telegram_booking_creates_event_in_selected_consultant_calendar(monkeypatch):

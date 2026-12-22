@@ -365,7 +365,8 @@ class CalendarClient:
             description += f"\nParent/guardian: {parent_name}"
         if patient_age_group:
             description += f"\nPatient age group: {patient_age_group}"
-        description += f"\nReferring doctor: {referral_name.strip() or 'None'}"
+        if referral_name.strip():
+            description += f"\nReferring doctor: {referral_name.strip()}"
         if telegram_chat_id is not None:
             description += f"\nTelegram Chat ID: {telegram_chat_id}"
         if observations:

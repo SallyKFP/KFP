@@ -50,6 +50,7 @@ from core.pending_booking import (
     extract_general_observations,
     has_booking_cancellation,
     inherit_modification_consultant,
+    is_follow_up_service,
     preserve_observations,
     preserves_pending_booking,
 )
@@ -58,6 +59,7 @@ from modules.booking.calendar import (
     CalendarClient,
     Slot,
     patient_age_group,
+    validate_patient_age_group,
     validate_booking_slot,
 )
 from modules.booking.availability import (
@@ -504,6 +506,7 @@ def _create_telegram_booking(
             patient_resides_in_singapore,
         ) = fields
         location_name = locations[0]["name"]
+        confirmed_age_group = ""
     elif len(fields) == 10:
         (
             service_name,
@@ -517,12 +520,31 @@ def _create_telegram_booking(
             patient_resides_in_singapore,
             location_name,
         ) = fields
+        confirmed_age_group = ""
+    elif len(fields) == 11:
+        (
+            service_name,
+            requested_date,
+            requested_time,
+            child_name,
+            child_dob,
+            parent_name,
+            booking_phone,
+            _referral_name,
+            patient_resides_in_singapore,
+            location_name,
+            confirmed_age_group,
+        ) = fields
     else:
         raise ValueError(BOOKING_USAGE)
 
+    service = _match_configured_item(booking.get("services", []), service_name, "service")
+    location = _match_configured_item(locations, location_name, "location")
+    follow_up = is_follow_up_service(service["name"])
+
     if not child_name.strip() or not parent_name.strip():
         raise ValueError("Please provide both the patient's full name and the parent's full name.")
-    if not _referral_name.strip():
+    if not follow_up and not _referral_name.strip():
         raise ValueError("Provide the referring person's name, or enter None if there is no referral.")
     residency_answer = patient_resides_in_singapore.strip().casefold()
     if residency_answer not in {"yes", "no"}:
@@ -545,9 +567,15 @@ def _create_telegram_booking(
     booking_phone = (
         f"+{normalized_booking_phone}" if normalized_booking_phone is not None else ""
     )
-    dob = validate_patient_dob(child_dob.strip(), config.get("client", {}).get("timezone", "UTC"))
-    service = _match_configured_item(booking.get("services", []), service_name, "service")
-    location = _match_configured_item(locations, location_name, "location")
+    dob = None
+    age_group = ""
+    if not follow_up:
+        if child_dob.strip():
+            dob = validate_patient_dob(
+                child_dob.strip(), config.get("client", {}).get("timezone", "UTC")
+            )
+        else:
+            age_group = validate_patient_age_group(confirmed_age_group)
     try:
         booking_date = date.fromisoformat(requested_date.strip())
         start_time = datetime.strptime(requested_time.strip(), "%H:%M").time()
@@ -557,7 +585,8 @@ def _create_telegram_booking(
     if booking_date.weekday() == 5:
         raise StaffHandoverRequired(BOOKING_HANDOVER_REPLY)
 
-    age_group = patient_age_group(dob, booking_date)
+    if dob is not None:
+        age_group = patient_age_group(dob, booking_date)
     timezone = pytz.timezone(config.get("client", {}).get("timezone", "UTC"))
     try:
         validate_booking_slot(
@@ -677,7 +706,7 @@ def _create_telegram_booking(
         f"Appointment confirmed: {service['name']} for {child_name.strip()} "
         f"(parent: {parent_name.strip()}) on {booking_date.isoformat()} "
         f"at {start_time.strftime('%H:%M')}{consultant_text} at {location['address']}. "
-        f"Fee: SGD {service.get('price', 0):,}.{modification_note}\n\n"
+        f"{modification_note}\n\n"
         f"{booking_confirmation_guidance(config, load_knowledge())}"
     )
 
@@ -1381,9 +1410,10 @@ async def _handle_update(
         details = pending.details
         fields = [
             details["service"], details["date"], details["time"], details["child_name"],
-            details["child_dob"], details["parent_name"], details.get("booking_phone", ""),
-            details["referral_name"],
+            details.get("child_dob", ""), details["parent_name"], details.get("booking_phone", ""),
+            details.get("referral_name", ""),
             details["patient_resides_in_singapore"], details["location"],
+            details.get("patient_age_group", ""),
         ]
         booking_args = (
             client, token, chat_id, config, fields, details.get("consultant"),

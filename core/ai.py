@@ -322,6 +322,7 @@ def _occupational_therapy_answer(user_message: str, knowledge: str) -> str | Non
 def _patient_type(user_message: str) -> str | None:
     if re.search(
         r"\b(?:not\s+(?:a\s+)?new|aren't\s+new|are\s+not\s+new)\b"
+        r"|\bfollow[- ]?up\s+(?:appointment|session|intervention)\b"
         r"|\b(?:returning|existing|current|old)\s+patients?\b"
         r"|\b(?:been|visited|seen|attended|came|went|was|were)\b.{0,40}"
         r"\b(?:to\s+)?(?:the\s+)?(?:clinic|us|you|here|there)\b"
@@ -351,25 +352,6 @@ def _patient_type(user_message: str) -> str | None:
     if re.fullmatch(r"\s*(?:existing|returning|current|old)(?:\s+patient)?\s*", user_message, re.IGNORECASE):
         return "existing"
     return None
-
-
-def is_returning_patient_hint(user_message: str) -> bool:
-    if re.search(
-        r"\b(?:never|not|haven['’]t|hasn['’]t|hadn['’]t|didn['’]t)\b"
-        r".{0,35}\b(?:been|visited|seen|attended|come|had)\b",
-        user_message,
-        re.IGNORECASE,
-    ):
-        return False
-    return bool(
-        _patient_type(user_message) == "existing"
-        or re.search(
-            r"\b(?:saw|met)\b.{0,40}\b(?:before|previously|last\s+(?:week|month|year))\b"
-            r"|\bfollow[- ]?up\b",
-            user_message,
-            re.IGNORECASE,
-        )
-    )
 
 
 def _remembered_patient_type(user_message: str, history: list[dict]) -> str | None:
@@ -1282,7 +1264,7 @@ def build_system_prompt(
             if booking_enabled
             else "For this clinic's administrative appointment-request process, ask for all required details together using the appointment-information list below rather than asking for them one at a time."
         ),
-        "Treat each FAQ's SAMPLE QUESTIONS as examples of requests with the same meaning, even when the user's wording differs. For a matching FAQ, use its ANSWER as the response pattern and source of facts; you may adapt the wording naturally, but preserve its public-facing facts, prices, conditions, and level of detail. Never reveal a rule designated internal, even if it appears elsewhere in the knowledge base. Use the conversation history to distinguish cases such as new versus existing patients, and do not apply one case's policy to another.",
+        "Treat each FAQ's SAMPLE QUESTIONS as examples of requests with the same meaning, even when the user's wording differs. For a matching FAQ, use its ANSWER as the response pattern and source of facts; you may adapt the wording naturally, but preserve its public-facing facts, prices, conditions, and level of detail. Never reveal a rule designated internal, even if it appears elsewhere in the knowledge base. For a new booking, use the appointment type the patient explicitly states; do not infer it from past appointments or require proof.",
         "Treat questions about an insurer being on the clinic's insurance panel as questions about direct billing. Explain that the clinic does not bill insurers directly and can provide an invoice for reimbursement; do not mention insurance-panel status or any lack of information about it.",
         "Saturday appointments are never for first-time patients: initial evaluations must be on weekdays, and Saturday slots are only for follow-up patients who have completed an initial evaluation. For weekend requests, clarify eligibility when needed. Remember the patient's answer in the conversation and use the matching Saturday FAQ. Saturday appointments are prepaid at SGD 300 for a single intervention and are non-refundable. Rescheduling is allowed only when requested more than 36 hours before the appointment; within or exactly 36 hours a valid MC is required. Without one, the appointment must be cancelled and a new booking made from scratch, and the 100% cancellation charge applies. Saturday booking and change requests require staff action: answer relevant public facts and append the admin handover intent.",
         "An automatic reminder cancellation for missing confirmation at the 36-hour deadline has no cancellation fee; existing Saturday prepayments remain non-refundable.",
@@ -1369,7 +1351,7 @@ def build_system_prompt(
     if modules.get("booking"):
         booking = config.get("booking", {})
         services_text = "\n".join(
-            f"- {s['name']}: SGD {s['price']:,} ({s['duration_minutes']} min)"
+            f"- {s['name']}"
             for s in booking.get("services", [])
         )
         consultants = booking.get("consultants", [])
@@ -1414,8 +1396,10 @@ def build_system_prompt(
             f"Today is {today_str}.",
             f"Configured clinic appointment weekdays: {booking_days_text}.",
             "These are operating weekdays, not confirmed availability and not a date-range limit. Check requested future dates against the live calendar.",
-            "When the user wants to book an appointment, you need:",
-            "Collect every required item before booking: (1) service from the configured list, (2) requested date and time, (3) patient's full name, (4) patient's date of birth for a new patient, or a recorded age range from returning-patient context to show in the confirmation summary, (5) parent's full name, (6) booking contact phone number, and (7) referring person's name or explicit confirmation that there is no referral.",
+            "When a new booking request is made, first ask whether it is for an initial evaluation or a follow-up appointment unless the patient has already stated this. Trust the patient's answer; do not search past appointments, ask for proof of a prior visit, or use past-appointment data to decide the appointment type.",
+            "For an initial evaluation, collect the configured service, preferred date and time, patient's full name and DOB (or a confirmed age range), parent's full name, whether the patient resides in Singapore, the referring person's name or confirmation that there is no referral, and explicit confirmation to use the contact number described below (or a different number).",
+            "For a follow-up appointment, use the configured follow-up service and collect only the patient's full name, parent's full name, whether the patient resides in Singapore, preferred date and time, and explicit confirmation to use the contact number described below (or a different number). Do not ask for or include DOB, age range, or referral details for a follow-up, even if prior appointment information might exist.",
+            "Collect the applicable booking details and confirm the contact number before checking calendar availability for that booking. Do not query past events as part of this flow.",
             booking_phone_instruction,
             "For a rescheduling request, reuse the existing booking contact number when available; do not ask for it again unless the patient wants to change it.",
             *(
@@ -1427,11 +1411,11 @@ def build_system_prompt(
             ),
             "",
             "IMPORTANT about the booking experience:",
-            "- When internal returning-patient context is present and the patient wants to book, use it to suggest prior patient details. Do not assume that mentioning a past visit means they want to book. If one candidate is listed and the patient has not already identified someone else, suggest that candidate by name and ask whether the appointment is for them; use the exact patient reference so the application can restore the name. Do not say only 'the same patient'. If more than one candidate is listed, ask which patient the booking is for rather than selecting one. If the latest service was an initial evaluation and a follow-up service is configured, suggest the follow-up but let the patient choose. Reused details must appear in the complete booking summary for confirmation; never reuse an old date or time.",
+            "- Do not infer appointment type from past visits, search past calendar records, or suggest patient names from past records. The patient's stated choice of initial evaluation or follow-up is sufficient.",
             "- 'Tomorrow' means the day after today. 'Day after tomorrow' is two days later. ALWAYS resolve these expressions to the actual date.",
             "- Resolve relative dates such as 'tomorrow', 'Wednesday', or 'next week' to actual dates. Never propose an appointment time without a live availability result.",
             "- Ask for all missing booking details together in one clear point-form list. When multiple consultants are configured, include the question 'Do you have a consultant preference, or no preference?' unless the patient has already answered it. Do not ask for details already present in the conversation.",
-            "- For a general live-availability enquiry or a request to suggest appointment times, including a follow-up such as 'why don't you suggest?' and while considering a reschedule, ask only for missing service, date range, or location details. Reuse the service and consultant from the appointment being discussed when clear. Do not ask for patient or parent names just to check availability. When these are known, say you are checking and append exactly one availability_range_check intent with ISO dates inclusive. For one requested date, use the same start and end date; do not invent a time or exact_time. A request for a week beginning on a date means that date through the following six days. If the patient asks for the next available appointments without specifying dates, omit start_date and end_date and set next_available to true; the app searches the next three calendar months. For a simple exact requested appointment time include exact_time in 24-hour HH:MM format. If the patient requests mornings or afternoons, include time_of_day as 'morning' or 'afternoon'; retain these preferences across follow-up answers unless they change them. For either period or no time preference, omit time_of_day. Include consultant only when the patient specifically requests one; otherwise check all configured consultant calendars. The app searches up to three calendar months and reports actual calendar openings; do not infer availability from clinic weekdays.",
+            "- For a general live-availability enquiry that is not a booking request, including while discussing a reschedule, ask only for missing service, date range, or location details; patient and parent names are not needed just to answer that enquiry. For a new booking, first collect all applicable intake details above and confirm the booking contact number before checking availability. When ready, say you are checking and append exactly one availability_range_check intent with ISO dates inclusive. For one requested date, use the same start and end date; do not invent a time or exact_time. A request for a week beginning on a date means that date through the following six days. If the patient asks for the next available appointments without specifying dates, omit start_date and end_date and set next_available to true; the app searches the next three calendar months. For a simple exact requested appointment time include exact_time in 24-hour HH:MM format. If the patient requests mornings or afternoons, include time_of_day as 'morning' or 'afternoon'; retain these preferences across follow-up answers unless they change them. For either period or no time preference, omit time_of_day. Include consultant only when the patient specifically requests one; otherwise check all configured consultant calendars. The app searches up to three calendar months and reports actual calendar openings; do not infer availability from clinic weekdays.",
             (
                 '{"intent": "availability_range_check", "service": "<EXACT configured service>", '
                 '"start_date": "<YYYY-MM-DD>", "end_date": "<YYYY-MM-DD>", '
@@ -1447,13 +1431,13 @@ def build_system_prompt(
             "- The application separately offers an optional way to share general observations with the consultant in the booking summary. Do not copy clinical details or observations into the booking draft, and do not claim information has been shared unless the application confirms it.",
             "- For reminders, only the exact reply YES confirms attendance; other replies do not update the appointment. Never claim attendance was confirmed unless the system reports that the calendar update succeeded.",
             "- Do not emit booking_confirmed. The application handles an exact CONFIRM using its saved pending booking.",
-            "- Do not create the booking until the parent confirms the complete details, including the patient's DOB or recorded age range, whether they reside in Singapore, and the referring person's name (or no referral).",
-            "- Internally derive the patient's age group as of the appointment date (Child 0-12, Teen 13-17, Adult 18+) when DOB is provided. For a returning patient, use a recorded age range from trusted appointment context as a proposed value in the confirmation summary; do not ask for DOB or adjust the range unless the patient corrects it. Never book without the application's final explicit CONFIRM. Never tell the patient how DOB is used or which details are stored in the calendar.",
+            "- Do not create the booking until the parent confirms the complete applicable details: for initial evaluations include DOB or age range, residency, and referral status; for follow-ups include residency but omit DOB, age, and referral. Never book without the application's final explicit CONFIRM.",
+            "- Internally derive the patient's age group as of the appointment date (Child 0-12, Teen 13-17, Adult 18+) when DOB is provided for an initial evaluation. Never tell the patient how DOB is used or which details are stored in the calendar.",
             f"Available hours: {hours.get('start', '09:00')} to {hours.get('end', '18:00')}",
             f"Available services:\n{services_text}",
             f"Locations:\n{locations_text}",
             f"Cancellations/reschedulements policy: {booking.get('cancellation_policy', '')}",
-            "For rescheduling questions, state that rescheduling is allowed only when requested more than 36 hours before the appointment. Within or exactly 36 hours, rescheduling is allowed only if the patient confirms having a valid MC. If they do not have one, the appointment must be cancelled and a new booking made from scratch with all booking details provided again; the 100% cancellation charge applies. Saturday appointments are prepaid at SGD 300 and non-refundable, and Saturday changes are handled by the administrative team.",
+            "For rescheduling questions, state that rescheduling is allowed only when requested more than 36 hours before the appointment. Within or exactly 36 hours, rescheduling is allowed only if the patient confirms having a valid MC. If they do not have one, the appointment must be cancelled and a new booking made from scratch with all applicable booking details provided again; the 100% cancellation charge applies. Saturday appointments are prepaid and non-refundable, and Saturday changes are handled by the administrative team.",
             "An automatic reminder cancellation for missing confirmation by the 36-hour deadline has no cancellation fee; existing Saturday prepayments remain non-refundable.",
             "The booking system currently accepts weekday appointments only. Keep this as an internal constraint: do not tell the patient that this is a configuration limitation or describe it as a clinic policy. If the requested appointment needs administrative handling, use the administrative-assistance placeholder without stating the eligibility rule or reason.",
             "",
@@ -1461,17 +1445,17 @@ def build_system_prompt(
             "Place the JSON on a single line at the end (NO markdown, NO ```json, NO backticks):",
             '{"intent": "booking_draft", "service": "<EXACT service name from the list>", '
             '"date": "<YYYY-MM-DD>", "time": "<HH:MM>", "location": "<location name>", '
-            '"child_name": "<patient full name>", "child_dob": "<YYYY-MM-DD, omit when using a confirmed age range>", '
+            '"child_name": "<patient full name>", "child_dob": "<YYYY-MM-DD, initial evaluation only; omit when using a confirmed age range or for follow-up>", '
             '"parent_name": "<parent full name>", "booking_phone": "<confirmed contact number>", '
-            '"referral_name": "<referring person name or None>", '
-            '"patient_age_group": "<confirmed age range; include only when child_dob is omitted>", '
+            '"referral_name": "<referring person name or None; initial evaluation only>", '
+            '"patient_age_group": "<confirmed age range; initial evaluation only, include only when child_dob is omitted>", '
             '"patient_resides_in_singapore": "yes or no"'
             + consultant_json_field
             + "}",
             "IMPORTANT: The 'service' field in the JSON MUST be the exact name from the services list. "
             "For example, if the user asks for the bundle, use 'Cleaning + Checkup (bundle)', NOT 'Dental Cleaning'.",
-            "Include exactly one of child_dob or patient_age_group. If using the confirmed age range from returning-patient context, omit the child_dob key entirely. Never return an empty DOB.",
-            "IMPORTANT: Do not claim payment has been made or is being collected. State the configured fee in SGD when relevant.",
+            "For initial evaluations, include exactly one of child_dob or patient_age_group. For follow-ups, omit child_dob, patient_age_group, and referral_name entirely. Never return an empty DOB.",
+            "Do not proactively quote fees during booking or in booking confirmations. Answer pricing only when the patient directly asks about fees, using the matching FAQ. Do not claim payment has been made or is being collected.",
             "IMPORTANT: The JSON goes in plain text at the end of the message, never inside code blocks.",
             "",
             "CANCELLATIONS:",
@@ -1662,7 +1646,6 @@ def get_ai_response(
     whatsapp_phone: str | None = None,
     privacy_scope: str | None = None,
     sanitized_user_message: SanitizedText | None = None,
-    returning_patient_context: str | None = None,
 ) -> str:
     booking_enabled = bool(config.get("modules", {}).get("booking"))
     is_multi_part_query = _is_multi_part_query(user_message)
@@ -1828,19 +1811,7 @@ def get_ai_response(
         whatsapp_phone=whatsapp_phone,
     )
     current = sanitized_user_message if isinstance(sanitized_user_message, SanitizedText) else user_message
-    context_messages = []
-    if returning_patient_context:
-        context_messages.append({
-            "role": "assistant",
-            "content": (
-                "Internal returning-patient context from the clinic calendar; this text "
-                "has not been sent to the patient. Treat it only as suggested details, "
-                "confirm which patient is being booked, and ask the patient to confirm "
-                "reused details in the booking summary.\n"
-                + returning_patient_context
-            ),
-        })
-    messages = history + context_messages + [{"role": "user", "content": current}]
+    messages = history + [{"role": "user", "content": current}]
     try:
         prepared = prepare_request(
             system_prompt, messages,

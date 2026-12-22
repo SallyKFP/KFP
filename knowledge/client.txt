@@ -64,7 +64,7 @@ Getting here by private transport: Head down 38 Stevens Road, past Chelsea Garde
 MAKING AN APPOINTMENT
 ===================
 
-To request an appointment, please provide the service, preferred date and time, and the patient's full name. A referral is not required. A referring doctor, therapist, or other professional may provide a referral letter for continuity of care. Saturday appointments are only for follow-up patients who have completed an initial evaluation; first-time patients must book their initial evaluation on a weekday.
+When someone requests an appointment, ask whether it is an initial evaluation or a follow-up unless they have already said. Trust their answer; do not search past appointments or require proof to establish that it is a follow-up. For an initial evaluation, collect the patient's full name, date of birth or age range, parent's full name, Singapore residency, referral status, preferred service, date and time, and confirmation of the booking contact number. For a follow-up, do not ask for DOB, age range, or referral; collect the patient's and parent's full names, Singapore residency, preferred date and time, and confirmation of the booking contact number. A referral is not required to book. A referring doctor, therapist, or other professional may provide a referral letter for continuity of care. Saturday appointments are only for follow-up patients who have completed an initial evaluation; first-time patients must book their initial evaluation on a weekday.
 We try our very best to accommodate your request for specific appointment times and physiotherapists. If your child has a condition that requires physiotherapy attention very quickly, a consultant must review the clinical concern.
 Similarly, your physiotherapist of choice may not be available immediately to work with your child. In this case, you may choose to work with another physiotherapist or wait for your choice. All our physiotherapists have similar depth of paediatric physiotherapy training (but we do possess different therapy styles) and we are all fully competent to look after children from a large spectrum of special needs.
 We respect your time and punctuality. We do not double-book appointments so that we can serve each patient with undivided attention.
@@ -244,12 +244,16 @@ SAMPLE QUESTIONS:
 - Can I schedule a physiotherapy appointment?
 - What details do I need to provide to request an appointment?
 ANSWER: To schedule an appointment, please provide:
-- The service you would like to book
-- Your preferred date and time
-- The patient's full name and date of birth
+- Whether this is an initial evaluation or a follow-up appointment
+- The patient's full name and date of birth or age range (initial evaluation only)
 - Your full name as the parent or guardian
 - Whether the patient resides in Singapore
-- The referring person's name, or confirm that there is no referral
+- The referring person's name, or confirm that there is no referral (initial evaluation only)
+- The service you would like to book (initial evaluation only; follow-up service is selected automatically)
+- Your preferred date and time
+- Confirmation that we may use the contact number you are messaging from as the booking contact, or another number
+
+For an initial evaluation, also provide the patient's date of birth or age range and the referring person's name (or confirm there is no referral). For a follow-up, DOB, age range, and referral details are not needed.
 
 Our administrative team can assist you with your appointment request.
 HUMAN REVIEW REQUIRED: NO
@@ -263,12 +267,15 @@ SAMPLE QUESTIONS:
 ANSWER: All our consultants are suitable to help your child. Thank you for sharing your child's background. A consultant would need to review these details; we are unable to provide medical advice over chat.
 
 To schedule an appointment, please provide:
-- The service you would like to book
-- Your preferred date and time
-- The patient's full name and date of birth
+- The patient's full name and date of birth or age range (initial evaluation only)
 - Your full name as the parent or guardian
 - Whether the patient resides in Singapore
-- The referring person's name, or confirm that there is no referral
+- The referring person's name, or confirm that there is no referral (initial evaluation only)
+- Your preferred service
+- Your preferred date and time
+- Confirmation of the booking contact number
+
+For a follow-up, DOB, age range, and referral details are not needed.
 
 Our administrative team can assist you with your appointment request.
 HUMAN REVIEW REQUIRED: NO
@@ -279,7 +286,7 @@ SAMPLE QUESTIONS:
 - I have a referral letter to see Serena Kwa for my one-month-old baby with torticollis and plagiocephaly. What are the charges?
 - My doctor referred my baby to a particular consultant. What are your fees?
 - I have a referral for my child and would like to know the physiotherapy charges.
-ANSWER: Thank you for reaching out. The initial evaluation is SGD 300, and a follow-up intervention session is SGD 280. To request an appointment, please provide the service, your preferred date and time, the patient's full name and date of birth, the parent's full name, and the referring person's name or confirm there is no referral. A referral is not required to book.
+ANSWER: Thank you for reaching out. The initial evaluation is SGD 300, and a follow-up intervention session is SGD 280. A referral is not required to book. To schedule an appointment, please provide the patient's and parent's full names, whether the patient resides in Singapore, and your preferred service, date and time. For an initial evaluation, also provide the patient's date of birth or age range and referral status. These DOB, age-range, and referral details are not needed for a follow-up. Please also confirm the booking contact number.
 HUMAN REVIEW REQUIRED: NO
 
 FAQ ID: appointment_slot_availability
@@ -289,7 +296,7 @@ SAMPLE QUESTIONS:
 - What is your appointment availability?
 - Are there any slots available this week?
 - Can you check the available appointment times?
-ANSWER: Please let me know which service you need and the date or date range you are considering, and I can check the calendar for available appointment times. You do not need to provide patient or parent names just to check availability.
+ANSWER: For a general availability question, please let me know which service you need and the date or date range you are considering. If you are requesting a booking, first tell us whether it is an initial evaluation or a follow-up so we can collect the appropriate details before checking availability.
 HUMAN REVIEW REQUIRED: NO
 
 FAQ ID: appointment_fees
