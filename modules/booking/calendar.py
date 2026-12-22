@@ -4,10 +4,13 @@ import json
 import logging
 import os
 import re
+import threading
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 
+import httplib2
 import pytz
+from google_auth_httplib2 import AuthorizedHttp
 from google.oauth2.service_account import Credentials
 from googleapiclient.discovery import build
 
@@ -200,6 +203,36 @@ def _get_redis():
         return None
 
 
+GOOGLE_REQUEST_TIMEOUT_SECONDS = 30
+
+
+class _PerThreadService:
+    """Drop-in for a Google API service that is safe to share between threads.
+
+    The underlying httplib2 connection is not thread-safe: two threads using one
+    service at once can corrupt memory and crash the process. Each thread lazily
+    gets its own service (own credentials and HTTP connection), and every request
+    has a timeout so a stalled Google call cannot hang a worker forever.
+    """
+
+    def __init__(self):
+        self._local = threading.local()
+
+    def _service(self):
+        service = getattr(self._local, "service", None)
+        if service is None:
+            creds = _get_credentials()
+            http = AuthorizedHttp(
+                creds, http=httplib2.Http(timeout=GOOGLE_REQUEST_TIMEOUT_SECONDS)
+            )
+            service = build("calendar", "v3", http=http)
+            self._local.service = service
+        return service
+
+    def __getattr__(self, name):
+        return getattr(self._service(), name)
+
+
 class CalendarClient:
     def __init__(self, calendar_id: str, calendar_owner_email: str,
                  business_hours: dict, timezone: str = "America/Argentina/Buenos_Aires"):
@@ -207,8 +240,7 @@ class CalendarClient:
         self._owner_email = calendar_owner_email
         self._business_hours = business_hours
         self._tz = pytz.timezone(timezone)
-        creds = _get_credentials()
-        self._service = build("calendar", "v3", credentials=creds)
+        self._service = _PerThreadService()
 
     def _slot_key(self, d: date, t: time) -> str:
         return f"slot_lock:{self._calendar_id}:{d.isoformat()}:{t.strftime('%H:%M')}"
