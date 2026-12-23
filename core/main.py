@@ -79,6 +79,7 @@ from core.pending_booking import (
     preserve_observations,
     preserves_pending_booking,
     answer_with_summary,
+    answer_without_confirm_prompt,
     consultant_question_reply,
     is_booking_side_question,
     is_consultant_question,
@@ -2445,7 +2446,8 @@ async def _process_message(phone: str, user_text: str, *, message_id: str | None
             response = (
                 f"{BOOKING_NOT_CONFIRMED}\n\n{active.summary}"
                 if active and active.awaiting_confirmation
-                else "I couldn't prepare a booking summary yet. Please ask me to review the booking details again."
+                else answer_without_confirm_prompt(response)
+                or "I couldn't prepare a booking summary yet. Please ask me to review the booking details again."
             )
         elif returning_patient_context:
             names = {

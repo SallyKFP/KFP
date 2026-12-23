@@ -506,11 +506,18 @@ _QUESTION_START = re.compile(
 )
 
 
+# A question that does not open the sentence ("oh before I do that, can I check ...").
+_QUESTION_WORD = re.compile(
+    r"\b(?:who|which|what|whats|what's|when|where|why|how|is|are|do|does|can|could|will|would|should)\b",
+    re.IGNORECASE,
+)
+
+
 def is_booking_side_question(text: str) -> bool:
     """A question about the pending booking that does not change it."""
     if len(text) > 300 or _CHANGE_CUE.search(text):
         return False
-    return "?" in text or bool(_QUESTION_START.match(text))
+    return "?" in text or bool(_QUESTION_START.match(text)) or bool(_QUESTION_WORD.search(text))
 
 
 _CONSULTANT_WORDS = re.compile(r"\b(?:consultants?|physio(?:therapists?)?s?|therapists?)\b", re.IGNORECASE)
@@ -523,10 +530,15 @@ def is_consultant_question(text: str) -> bool:
 _CONFIRM_SENTENCE = re.compile(r"[^.!?\n]*\b(?:reply|send|type)\s+[*'\"`]*confirm\b[^.!?\n]*[.!?]?", re.IGNORECASE)
 
 
+def answer_without_confirm_prompt(answer: str) -> str:
+    """The AI's answer with any stray summary or "reply CONFIRM" instruction removed."""
+    answer = answer.split("Please check these booking details", 1)[0]
+    return _CONFIRM_SENTENCE.sub("", answer).strip()
+
+
 def answer_with_summary(answer: str, summary: str) -> str:
     """Keep the answer to the patient's question, then show the unchanged summary again."""
-    answer = answer.split("Please check these booking details", 1)[0]
-    answer = _CONFIRM_SENTENCE.sub("", answer).strip()
+    answer = answer_without_confirm_prompt(answer)
     return f"{answer}\n\n{summary}" if answer else summary
 
 
