@@ -1416,7 +1416,7 @@ def build_system_prompt(
             "These are operating weekdays, not confirmed availability and not a date-range limit. Check requested future dates against the live calendar.",
             "When the user wants to book an appointment, you need:",
             "Collect every required item before booking: (1) service from the configured list, (2) requested date and time, (3) patient's full name, (4) patient's date of birth for a new patient, or a recorded age range from returning-patient context to show in the confirmation summary, (5) parent's full name, (6) booking contact phone number, and (7) referring person's name or explicit confirmation that there is no referral.",
-            "EXCEPTION for the Follow-up service only (never for an initial evaluation). The patient is already on record, so ask only for the patient's full name (or which patient, when internal returning-patient context lists several), the parent's or guardian's full name, the preferred date and time, and the consultant preference. When returning-patient context lists the patient, use the exact patient reference from it for child_name. Never ask for a date of birth, age range, referral, residence or contact number for a follow-up: the application fills in what it has from the saved record. Use \"None\" for referral_name and \"yes\" for patient_resides_in_singapore.",
+            "EXCEPTION for the Follow-up service only (never for an initial evaluation). The patient is already on record, so ask only for the parent's or guardian's full name, the preferred date and time, and the consultant preference. When returning-patient context lists exactly one patient and the message names nobody else, use that patient without asking for or confirming the name: use the exact patient reference from the context for child_name, and ask nothing about the patient (the booking summary shows the name for checking). When it lists several, ask which patient and name the options. When it lists none, also ask for the patient's full name. Never ask for a date of birth, age range, referral, residence or contact number for a follow-up: the application fills in what it has from the saved record. Use \"None\" for referral_name and \"yes\" for patient_resides_in_singapore.",
             booking_phone_instruction,
             "For a rescheduling request, reuse the existing booking contact number when available; do not ask for it again unless the patient wants to change it.",
             *(
@@ -1428,7 +1428,7 @@ def build_system_prompt(
             ),
             "",
             "IMPORTANT about the booking experience:",
-            "- When internal returning-patient context is present and the patient wants to book, use it to suggest prior patient details. Do not assume that mentioning a past visit means they want to book. If one candidate is listed and the patient has not already identified someone else, suggest that candidate by name and ask whether the appointment is for them; use the exact patient reference so the application can restore the name. Do not say only 'the same patient'. If more than one candidate is listed, ask which patient the booking is for rather than selecting one. If the latest service was an initial evaluation and a follow-up service is configured, suggest the follow-up but let the patient choose. If the patient has chosen a follow-up, do not list the new-patient checklist: follow the Follow-up exception in the booking rules. Reused details must appear in the complete booking summary for confirmation; never reuse an old date or time.",
+            "- When internal returning-patient context is present and the patient wants to book, use it to suggest prior patient details. Do not assume that mentioning a past visit means they want to book. If one candidate is listed and the patient has not already identified someone else, for an initial evaluation, suggest that candidate by name and ask whether the appointment is for them; for a follow-up, do not ask: just use them. Always use the exact patient reference so the application can restore the name. Do not say only 'the same patient'. If more than one candidate is listed, ask which patient the booking is for rather than selecting one. If the latest service was an initial evaluation and a follow-up service is configured, suggest the follow-up but let the patient choose. If the patient has chosen a follow-up, do not list the new-patient checklist: follow the Follow-up exception in the booking rules. Reused details must appear in the complete booking summary for confirmation; never reuse an old date or time.",
             "- 'Tomorrow' means the day after today. 'Day after tomorrow' is two days later. ALWAYS resolve these expressions to the actual date.",
             "- Resolve relative dates such as 'tomorrow', 'Wednesday', or 'next week' to actual dates. Never propose an appointment time without a live availability result.",
             "- Ask for all missing booking details together in one clear point-form list. When multiple consultants are configured, include the question 'Do you have a consultant preference, or no preference?' unless the patient has already answered it. Do not ask for details already present in the conversation.",
@@ -1840,9 +1840,9 @@ def get_ai_response(
             "role": "assistant",
             "content": (
                 "Internal returning-patient context from the clinic calendar; this text "
-                "has not been sent to the patient. Treat it only as suggested details, "
-                "confirm which patient is being booked, and ask the patient to confirm "
-                "reused details in the booking summary.\n"
+                "has not been sent to the patient. Treat it as saved details of the patient, "
+                "ask which patient only when several are listed, and show reused "
+                "details in the booking summary.\n"
                 + returning_patient_context
             ),
         })

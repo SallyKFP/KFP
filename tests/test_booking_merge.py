@@ -794,3 +794,12 @@ async def test_returning_follow_up_summary_from_parent_name_and_date_only(chat, 
         assert hidden not in reply
     saved = pending(chat).details
     assert saved["patient_age_group"] == "Child (0-12)" and saved["booking_phone"] == "+6598765432"
+
+
+def test_prompt_does_not_ask_a_single_known_follow_up_patient_to_confirm_their_name():
+    import inspect
+    import core.ai as ai
+    source = inspect.getsource(ai)
+    assert "use that patient without asking for or confirming the name" in source
+    assert "for a follow-up, do not ask: just use them" in source
+    assert "ask the patient to confirm reused details" not in source
