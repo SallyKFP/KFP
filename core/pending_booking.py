@@ -372,6 +372,27 @@ def validate_details(details: dict, *, timezone: str = "UTC") -> dict[str, str]:
     return result
 
 
+def fill_follow_up_from_record(details: dict, past_events: list[dict]) -> None:
+    """For a follow-up, take the age range and contact number from the patient's last appointment.
+
+    Only the patient named in the booking is matched, and only values the patient already
+    gave for that earlier appointment are used (changes ``details``).
+    """
+    if not is_follow_up_service(details.get("service")):
+        return
+    name = str(details.get("child_name", "")).strip().casefold()
+    event = next(
+        (e for e in past_events if name and str(e.get("patient_name", "")).strip().casefold() == name),
+        None,
+    )
+    if event is None:
+        return
+    if not details.get("child_dob") and not details.get("patient_age_group") and event.get("patient_age_group"):
+        details["patient_age_group"] = event["patient_age_group"]
+    if not details.get("booking_phone") and event.get("booking_phone"):
+        details["booking_phone"] = event["booking_phone"]
+
+
 _NO_PREFERENCE = re.compile(
     r"(?:no preference|no pref|none|any(?:one)?|either|either one|no|n/?a|not specified|nil)[.!]*",
     re.IGNORECASE,
@@ -388,13 +409,11 @@ def format_summary(details: dict[str, str], proposed_observations: str | None = 
             continue
         lines.append(f"- {label}: {details[key]}")
         if key == "child_name":
-            age_detail = (
-                ("Patient DOB", details["child_dob"])
-                if details.get("child_dob")
-                else ("Patient age range", details["patient_age_group"])
-            )
-            lines.append(f"- {age_detail[0]}: {age_detail[1]}")
-    if details.get("booking_phone"):
+            if details.get("child_dob"):
+                lines.append(f"- Patient DOB: {details['child_dob']}")
+            elif not default_follow_up:
+                lines.append(f"- Patient age range: {details['patient_age_group']}")
+    if details.get("booking_phone") and not default_follow_up:
         lines.append(f"- Booking contact phone: {details['booking_phone']}")
     if details.get("consultant"):
         lines.append(f"- Consultant: {details['consultant']}")

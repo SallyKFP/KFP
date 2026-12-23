@@ -73,6 +73,7 @@ from core.pending_booking import (
     existing_proposal,
     extract_general_observations,
     has_booking_cancellation,
+    fill_follow_up_from_record,
     is_follow_up_service,
     inherit_modification_consultant,
     preserve_observations,
@@ -2225,6 +2226,7 @@ async def _process_message(phone: str, user_text: str, *, message_id: str | None
             await WA.send_text(phone, merge.question)
             return
         details = merge.details
+        fill_follow_up_from_record(details, past_events)
         proposal = existing_proposal(details, pending) if pending else extract_general_observations(history, user_text)
         preserve_observations(details, pending)
         modification = pending.modification if pending else _get_pending_modification(phone)
@@ -2316,14 +2318,6 @@ async def _process_message(phone: str, user_text: str, *, message_id: str | None
             (
                 not returning_patient_context
                 and not _booking_details_provided(history, sanitized_user_message)
-            )
-            or (
-                # A follow-up always needs the date of birth: only an age range is on record.
-                is_follow_up_service(intent.get("service"))
-                and not _DOB_REFERENCE.search(
-                    "\n".join(str(m.get("content", "")) for m in history)
-                    + "\n" + str(sanitized_user_message or "")
-                )
             )
         )
     ):

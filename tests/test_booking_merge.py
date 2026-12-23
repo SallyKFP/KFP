@@ -705,4 +705,85 @@ def test_prompt_limits_the_follow_up_questions():
 
     prompt = build_system_prompt(main.CONFIG, "")
     assert "EXCEPTION for the Follow-up service only" in prompt
-    assert "Always ask for the date of birth for a follow-up" in prompt
+    assert "ask only which patient" in prompt
+    assert "Do not ask for the patient's name, date of birth, referral, residence or contact number" in prompt
+
+
+PAST = [
+    {"patient_name": "Lim Kai En", "patient_age_group": "Child (0-12)", "booking_phone": "+6598765432",
+     "parent_name": "Ong Mei Lin"},
+    {"patient_name": "Testing", "patient_age_group": "Teen (13-17)", "booking_phone": "+6500000000"},
+]
+RETURNING = {k: v for k, v in FOLLOW_UP.items() if k not in {"child_dob", "booking_phone"}}
+
+
+def test_follow_up_takes_age_range_and_phone_from_the_patients_last_appointment():
+    details = dict(RETURNING)
+    pending_booking.fill_follow_up_from_record(details, PAST)
+    assert details["patient_age_group"] == "Child (0-12)"
+    assert details["booking_phone"] == "+6598765432"
+    record = PendingBookings(clock=lambda: 0).put("k", details)
+    assert record.summary.splitlines()[1:] and "Please check these booking details:" in record.summary
+
+
+def test_follow_up_summary_has_only_the_agreed_lines():
+    details = dict(RETURNING)
+    pending_booking.fill_follow_up_from_record(details, PAST)
+    summary = PendingBookings(clock=lambda: 0).put("k", details).summary
+    shown = [line[2:].split(":")[0] for line in summary.splitlines() if line.startswith("- ")]
+    assert shown == ["Service", "Date", "Time", "Patient", "Parent", "Location", "Consultant"]
+    assert "age range" not in summary and "phone" not in summary and "DOB" not in summary
+
+
+def test_follow_up_summary_shows_a_date_of_birth_the_patient_gave():
+    summary = PendingBookings(clock=lambda: 0).put("k", dict(FOLLOW_UP)).summary
+    assert "- Patient DOB: 2020-05-03" in summary
+
+
+def test_record_is_matched_by_the_patient_named_in_the_booking():
+    details = {**RETURNING, "child_name": "Someone Else"}
+    pending_booking.fill_follow_up_from_record(details, PAST)
+    assert "patient_age_group" not in details and "booking_phone" not in details
+
+
+def test_record_never_overrides_what_the_patient_gave_and_ignores_initial_evaluations():
+    details = {**RETURNING, "booking_phone": "+6591111111", "child_dob": "2019-01-02"}
+    pending_booking.fill_follow_up_from_record(details, PAST)
+    assert details["booking_phone"] == "+6591111111" and "patient_age_group" not in details
+    initial = {**SAVED}
+    initial.pop("child_dob"); initial.pop("booking_phone")
+    pending_booking.fill_follow_up_from_record(initial, PAST)
+    assert "patient_age_group" not in initial and "booking_phone" not in initial
+
+
+def test_without_a_record_a_follow_up_still_needs_an_age_range_or_dob():
+    with pytest.raises(ValueError, match="age range or date of birth"):
+        PendingBookings(clock=lambda: 0).put("k", dict(RETURNING))
+
+
+@pytest.mark.asyncio
+async def test_returning_follow_up_summary_from_parent_name_and_date_only(chat, monkeypatch):
+    monkeypatch.setattr(chat.main, "_find_past_events_by_phone", lambda phone: PAST)
+
+    def model(**kwargs):
+        chat.calls.append(kwargs)
+        first = kwargs["messages"][-1]["content"]
+        ref = lambda label: re.search(label + r": (<PII_[^>]+>)", first).group(1)
+        draft = {"intent": "booking_draft", "service": "Follow-up intervention", "date": "2030-01-07",
+                 "time": "10:00", "location": "Clinic", "child_name": ref("Patient"),
+                 "parent_name": ref("Parent")}
+        return NS(content=[NS(type="text", text=json.dumps(draft))], stop_reason="end_turn")
+
+    monkeypatch.setattr("core.ai.get_client", lambda: NS(messages=NS(create=model)))
+    await chat.main._process_message(
+        PHONE, "Please book a follow-up on 2030-01-07 at 10:00.\nPatient: Lim Kai En\nParent: Ong Mei Lin",
+    )
+    reply = chat.send.await_args.args[1]
+    assert reply.startswith("Please check these booking details:")
+    for line in ("- Service: Follow-up intervention", "- Date: 2030-01-07", "- Time: 10:00",
+                 "- Patient: Lim Kai En", "- Parent: Ong Mei Lin", "- Consultant:"):
+        assert line in reply
+    for hidden in ("Referral", "resides", "age range", "phone", "DOB"):
+        assert hidden not in reply
+    saved = pending(chat).details
+    assert saved["patient_age_group"] == "Child (0-12)" and saved["booking_phone"] == "+6598765432"
