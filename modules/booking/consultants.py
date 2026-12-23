@@ -96,3 +96,29 @@ def consultant_slot_is_reserved(
     if "serena" in name:
         return appointment_date.weekday() == 2
     return False
+
+
+def free_consultant_names(booking: dict, details: dict, calendar_factory) -> list[str]:
+    """Names of the consultants who could see a patient at the booking's date and time.
+
+    Returns an empty list when that cannot be worked out (the caller then says nothing
+    about who is free instead of guessing).
+    """
+    try:
+        service = next(
+            item for item in booking.get("services", [])
+            if item["name"].casefold() == str(details.get("service", "")).strip().casefold()
+        )
+        appointment_date = date.fromisoformat(details["date"])
+        start_time = time.fromisoformat(details["time"])
+        names = []
+        for consultant in configured_consultants(booking):
+            if consultant_slot_is_reserved(consultant["name"], appointment_date, start_time):
+                continue
+            if calendar_factory(consultant["name"]).is_slot_available(
+                appointment_date, start_time, service["duration_minutes"]
+            ):
+                names.append(consultant["name"])
+        return names
+    except Exception:
+        return []

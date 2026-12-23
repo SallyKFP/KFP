@@ -76,6 +76,10 @@ from core.pending_booking import (
     inherit_modification_consultant,
     preserve_observations,
     preserves_pending_booking,
+    answer_with_summary,
+    consultant_question_reply,
+    is_booking_side_question,
+    is_consultant_question,
 )
 from core.rescheduling import is_within_rescheduling_window
 from core.whatsapp import (
@@ -98,6 +102,7 @@ from modules.booking.consultants import (
     allocate_consultant,
     configured_consultants,
     consultant_slot_is_reserved,
+    free_consultant_names,
     resolve_consultant,
 )
 from modules.payments.mercadopago import MPClient, validate_mp_signature
@@ -1858,6 +1863,7 @@ async def _process_message(phone: str, user_text: str, *, message_id: str | None
     pending = PENDING_BOOKINGS.get(key)
     booking_prompt = pending is not None and pending.awaiting_confirmation
     booking_question = awaiting_booking_information(history)
+    keep_summary_for_question = False
     if is_exact_reply(user_text, "APPROVE NOTE"):
         try:
             response = PENDING_BOOKINGS.approve_observations(key).summary
@@ -1916,8 +1922,19 @@ async def _process_message(phone: str, user_text: str, *, message_id: str | None
             HISTORY.add(phone, "assistant", response)
             await WA.send_text(phone, response)
             return
+        if is_consultant_question(user_text) and not pending.details.get("consultant"):
+            free_names = await asyncio.to_thread(
+                free_consultant_names, CONFIG.get("booking", {}), pending.details, _get_calendar_client
+            )
+            response = consultant_question_reply(pending.details, free_names, pending.summary)
+            HISTORY.add(phone, "assistant", response)
+            await WA.send_text(phone, response)
+            return
         if preserves_pending_booking(user_text):
             await WA.send_text(phone, BOOKING_NOT_CONFIRMED)
+        elif is_booking_side_question(user_text):
+            # A question about the booking: answer it below, then show the same summary again.
+            keep_summary_for_question = True
         else:
             PENDING_BOOKINGS.invalidate(key)
             await WA.send_text(
@@ -2126,6 +2143,11 @@ async def _process_message(phone: str, user_text: str, *, message_id: str | None
 
     # Check for intent
     intent, visible_response = extract_booking_intent(ai_response)
+    if keep_summary_for_question and not intent:
+        response = answer_with_summary(ai_response, pending.summary)
+        HISTORY.add(phone, "assistant", response)
+        await WA.send_text(phone, response)
+        return
 
     if (
         intent

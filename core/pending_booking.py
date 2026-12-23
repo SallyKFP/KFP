@@ -442,6 +442,68 @@ def preserves_pending_booking(text: str) -> bool:
     ))
 
 
+_CHANGE_CUE = re.compile(
+    r"\b(?:change|changing|instead|reschedul\w*|switch\w*|move|moving|actually|different|rather|"
+    r"another|other|earlier|later|cancel\w*|stop|abandon|never ?mind|book|"
+    r"tomorrow|today|next|mon(?:day)?|tue(?:s|sday)?|wed(?:nesday)?|thu(?:r|rs|rsday)?|"
+    r"fri(?:day)?|sat(?:urday)?|sun(?:day)?|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|"
+    r"may|june?|july?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|"
+    r"morning|afternoon|evening|noon|typo|misspell\w*|spelling|spelt|spelled|wrong|my name|"
+    r"his name|her name|dob|birthday|born|phone number)\b"
+    r"|\d{1,2}\s*(?:am|pm)\b|\b\d{1,2}:\d{2}\b|\b\d{1,2}[/-]\d{1,2}\b|\b\d{4}-\d{2}-\d{2}\b",
+    re.IGNORECASE,
+)
+_QUESTION_START = re.compile(
+    r"\s*(?:so\s+|and\s+|ok(?:ay)?,?\s+|just\s+)?(?:who|which|what|whats|what's|when|where|why|how|"
+    r"is|are|do|does|did|can|could|will|would|should|may|might|am)\b",
+    re.IGNORECASE,
+)
+
+
+def is_booking_side_question(text: str) -> bool:
+    """A question about the pending booking that does not change it."""
+    if len(text) > 300 or _CHANGE_CUE.search(text):
+        return False
+    return "?" in text or bool(_QUESTION_START.match(text))
+
+
+_CONSULTANT_WORDS = re.compile(r"\b(?:consultants?|physio(?:therapists?)?s?|therapists?)\b", re.IGNORECASE)
+
+
+def is_consultant_question(text: str) -> bool:
+    return bool(_CONSULTANT_WORDS.search(text)) and is_booking_side_question(text)
+
+
+_CONFIRM_SENTENCE = re.compile(r"[^.!?\n]*\b(?:reply|send|type)\s+[*'\"`]*confirm\b[^.!?\n]*[.!?]?", re.IGNORECASE)
+
+
+def answer_with_summary(answer: str, summary: str) -> str:
+    """Keep the answer to the patient's question, then show the unchanged summary again."""
+    answer = answer.split("Please check these booking details", 1)[0]
+    answer = _CONFIRM_SENTENCE.sub("", answer).strip()
+    return f"{answer}\n\n{summary}" if answer else summary
+
+
+def consultant_question_reply(details: dict, free_names: list[str], summary: str) -> str:
+    chosen = details.get("consultant")
+    if chosen:
+        answer = f"The summary below has {chosen} as the consultant."
+    else:
+        answer = "No consultant has been chosen for this booking yet."
+        if free_names:
+            answer += f" At that time {_join_names(free_names)} can see the patient."
+        answer += (
+            " If you do not choose one, the clinic assigns an available consultant when you "
+            "confirm, and you will see the name in the booking confirmation. "
+            "To request a specific consultant, tell me their name and I will update the summary."
+        )
+    return f"{answer}\n\n{summary}"
+
+
+def _join_names(names: list[str]) -> str:
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+
+
 def has_booking_cancellation(text: str) -> bool:
     if "?" in text and not re.match(r"\s*(?:please\s+)?(?:cancel|stop|abandon)\b", text, re.IGNORECASE):
         return False
