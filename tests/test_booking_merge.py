@@ -852,3 +852,22 @@ async def test_lost_summary_is_rebuilt_instead_of_telling_the_patient_to_confirm
     assert last.startswith("Please check these booking details:")
     assert "- Patient: Lim Kai En" in last
     assert pending(chat).awaiting_confirmation
+
+
+@pytest.mark.asyncio
+async def test_confirm_with_no_saved_summary_rebuilds_it(chat):
+    def reply(kw, ref):
+        assert "No booking summary is waiting" in json.dumps(kw["system"]) + json.dumps(kw["messages"])
+        return {"intent": "booking_draft", "service": "Initial evaluation", "date": "2030-01-07",
+                "time": "10:00", "location": "Clinic", "child_name": ref("Patient"),
+                "child_dob": ref("DOB"), "parent_name": ref("Parent"),
+                "booking_phone": re.search(r"contact reference is (<PII_[^>]+>)", kw["system"]).group(1),
+                "referral_name": "None", "patient_resides_in_singapore": "yes"}
+
+    chat.second = reply
+    await chat.main._process_message(PHONE, FIRST.format(child="Lim Kai En", parent="Ong Mei Lin"))
+    chat.main.PENDING_BOOKINGS.invalidate(f"whatsapp:{PHONE}")
+    await chat.main._process_message(PHONE, "confirm")
+    last = chat.send.await_args.args[1]
+    assert last.startswith("Please check these booking details:") and "- Patient: Lim Kai En" in last
+    assert "no active booking summary" not in last

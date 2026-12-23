@@ -1366,6 +1366,7 @@ async def _handle_update(
         await _reply_to_message(client, token, chat_id, PRIVACY_UNAVAILABLE)
         return
     pending = PENDING_BOOKINGS.get(key)
+    rebuild_summary = False
     booking_prompt = pending is not None and pending.awaiting_confirmation
     booking_question = awaiting_booking_information(conversation)
     if is_exact_reply(user_text, "APPROVE NOTE"):
@@ -1393,30 +1394,28 @@ async def _handle_update(
             await _reply_to_message(client, token, chat_id, response)
             return
         pending = PENDING_BOOKINGS.take(key)
-        if pending is None:
-            response = "There is no active booking summary to confirm. Please ask me to prepare a new booking summary."
+        if pending is not None:
+            details = pending.details
+            fields = [
+                details["service"], details["date"], details["time"], details["child_name"],
+                details["child_dob"], details["parent_name"], details.get("booking_phone", ""),
+                details["referral_name"],
+                details["patient_resides_in_singapore"], details["location"],
+            ]
+            booking_args = (
+                client, token, chat_id, config, fields, details.get("consultant"),
+                pending.modification,
+            )
+            if details.get("observations"):
+                response = await _handle_book_command(*booking_args, observations=details["observations"])
+            else:
+                response = await _handle_book_command(*booking_args)
+            if pending.modification and response.startswith("Appointment confirmed:"):
+                _pending_modifications.pop(chat_id, None)
             history.add(str(user_id), "assistant", response)
-            await _reply_to_message(client, token, chat_id, response)
             return
-        details = pending.details
-        fields = [
-            details["service"], details["date"], details["time"], details["child_name"],
-            details["child_dob"], details["parent_name"], details.get("booking_phone", ""),
-            details["referral_name"],
-            details["patient_resides_in_singapore"], details["location"],
-        ]
-        booking_args = (
-            client, token, chat_id, config, fields, details.get("consultant"),
-            pending.modification,
-        )
-        if details.get("observations"):
-            response = await _handle_book_command(*booking_args, observations=details["observations"])
-        else:
-            response = await _handle_book_command(*booking_args)
-        if pending.modification and response.startswith("Appointment confirmed:"):
-            _pending_modifications.pop(chat_id, None)
-        history.add(str(user_id), "assistant", response)
-        return
+        # Nothing saved to confirm: ask the AI to rebuild the summary from the conversation.
+        rebuild_summary = True
     if pending and has_booking_cancellation(user_text):
         PENDING_BOOKINGS.clear(key)
         _pending_modifications.pop(chat_id, None)
@@ -1578,7 +1577,9 @@ async def _handle_update(
             privacy_scope=f"telegram:{chat_id}",
             sanitized_user_message=sanitized_user_message,
             **(
-                {"pending_booking_context": BOOKING_UPDATE_CONTEXT}
+                {"pending_booking_context": NO_SUMMARY_CONTEXT}
+                if rebuild_summary
+                else {"pending_booking_context": BOOKING_UPDATE_CONTEXT}
                 if pending is not None else {}
             ),
         )
@@ -1620,6 +1621,11 @@ async def _handle_update(
             )
             return
         intent, answer = extract_booking_intent(raw_answer)
+    if rebuild_summary and not intent:
+        response = "There is no active booking summary to confirm. Please ask me to prepare a new booking summary."
+        history.add(str(user_id), "assistant", response)
+        await _reply_to_message(client, token, chat_id, response)
+        return
     if keep_summary_for_question and not intent:
         response = answer_with_summary(raw_answer, pending.summary)
         history.add(str(user_id), "assistant", response)

@@ -2369,6 +2369,7 @@ async def test_whatsapp_saved_summary_survives_question_and_books_saved_values(m
     ai = mocker.patch("core.main.get_ai_response", side_effect=[
         json.dumps({"intent": "booking_draft", **booking_details()}),
         "The clinic is on Main Street.",
+        "Which booking would you like to confirm?",
     ])
     send = mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
     booking = mocker.patch("core.main._handle_booking_intent", new_callable=mocker.AsyncMock)
@@ -2382,6 +2383,8 @@ async def test_whatsapp_saved_summary_survives_question_and_books_saved_values(m
     assert ai.call_count == 2
     await _process_message("6591234567", "CONFIRM")
     booking.assert_awaited_once()
+    # The saved summary is gone: the AI is asked to rebuild it, and with no draft the patient is told so.
+    assert ai.call_count == 3
     assert "no active booking summary" in send.await_args.args[1]
 
 
