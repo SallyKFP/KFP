@@ -242,7 +242,8 @@ def chat(monkeypatch, mocker):
                      "referral_name": "None", "patient_resides_in_singapore": "yes"}
         else:
             draft = state.second(kwargs, ref)
-        return NS(content=[NS(type="text", text=json.dumps(draft))], stop_reason="end_turn")
+        text = draft if isinstance(draft, str) else json.dumps(draft)
+        return NS(content=[NS(type="text", text=text)], stop_reason="end_turn")
 
     monkeypatch.setattr("core.ai.get_client", lambda: NS(messages=NS(create=model)))
     return state
@@ -393,3 +394,162 @@ async def test_telegram_time_change_keeps_the_saved_names(monkeypatch, second):
     assert "- Patient: Lim Kai En" in summary and "- Parent: Ong Mei Lin" in summary
     assert "- Time: 14:00" in summary and "+6591234567" in summary
     assert "ONLY the fields" in json.dumps(calls[1]["messages"])
+
+
+# ---- questions while a summary waits for CONFIRM ------------------------------
+
+@pytest.mark.parametrize("text", [
+    "So which consultant will the child be seeing?",
+    "Is there parking at the clinic?",
+    "How long does the session take?",
+    "Do I need to bring anything",
+    "What should we wear?",
+])
+def test_questions_are_side_questions(text):
+    assert pending_booking.is_booking_side_question(text)
+
+
+@pytest.mark.parametrize("text", [
+    "Can we do 2pm instead?",
+    "Actually make it Tuesday",
+    "Is Monday 4 Jan possible?",
+    "Can I move it to the afternoon?",
+    "Please cancel this",
+    "The name is spelt wrong",
+    "Please send it",
+])
+def test_changes_are_not_side_questions(text):
+    assert not pending_booking.is_booking_side_question(text)
+
+
+def test_answer_with_summary_drops_confirm_instructions_and_ai_summaries():
+    summary = "Please check these booking details:\n- Time: 10:00\n\nReply CONFIRM only."
+    out = pending_booking.answer_with_summary(
+        "Parking is free. To book this appointment, reply CONFIRM only.\n\n"
+        "Please check these booking details:\n- Time: 99:00", summary,
+    )
+    assert out.startswith("Parking is free.")
+    assert out.count("Please check these booking details") == 1 and "99:00" not in out
+
+
+@pytest.mark.asyncio
+async def test_question_keeps_the_summary_and_is_answered(chat):
+    chat.second = lambda kw, ref: "Parking is free for patients. To book it, reply CONFIRM only."
+    await chat.main._process_message(PHONE, FIRST.format(child="Lim Kai En", parent="Ong Mei Lin"))
+    await chat.main._process_message(PHONE, "Is there parking at the clinic?")
+    texts = [c.args[1] for c in chat.send.await_args_list]
+    assert not any("no longer awaiting" in t or "couldn't prepare" in t for t in texts)
+    assert texts[-1].startswith("Parking is free for patients.")
+    assert "- Patient: Lim Kai En" in texts[-1]
+    assert pending(chat).awaiting_confirmation
+
+
+@pytest.mark.asyncio
+async def test_a_change_still_replaces_the_summary(chat):
+    chat.second = lambda kw, ref: {"intent": "booking_draft", "time": "14:00"}
+    await chat.main._process_message(PHONE, FIRST.format(child="Lim Kai En", parent="Ong Mei Lin"))
+    await chat.main._process_message(PHONE, "Can we do 2pm instead?")
+    assert "- Time: 14:00" in chat.send.await_args.args[1]
+
+
+@pytest.mark.asyncio
+async def test_consultant_question_with_none_chosen_names_who_is_free(chat, monkeypatch):
+    seen = {}
+
+    def free(booking, details, factory):
+        seen["details"] = details
+        return ["Sarah", "Serena"]
+
+    monkeypatch.setattr(chat.main, "free_consultant_names", free)
+    await chat.main._process_message(PHONE, FIRST.format(child="Lim Kai En", parent="Ong Mei Lin"))
+    await chat.main._process_message(PHONE, "So which consultant will the child be seeing?")
+    reply = chat.send.await_args.args[1]
+    assert "No consultant has been chosen" in reply
+    assert "Sarah and Serena" in reply
+    assert "assigns an available consultant when you confirm" in reply
+    assert "- Patient: Lim Kai En" in reply and "reply CONFIRM" in reply
+    assert len(chat.calls) == 1  # answered without another model call
+    assert pending(chat).awaiting_confirmation
+    assert seen["details"]["time"] == "10:00"
+
+
+def test_consultant_reply_when_one_is_chosen():
+    out = pending_booking.consultant_question_reply({"consultant": "Serena"}, [], "SUMMARY")
+    assert out.startswith("The summary below has Serena") and out.endswith("SUMMARY")
+
+
+def test_free_consultants_skips_reserved_and_booked(monkeypatch):
+    from modules.booking.consultants import free_consultant_names
+
+    booking = {
+        "services": [{"name": "Initial evaluation", "duration_minutes": 60}],
+        "consultants": [
+            {"name": "Sarah", "calendar_id": "a"}, {"name": "Serena", "calendar_id": "b"},
+            {"name": "Mia", "calendar_id": "c"},
+        ],
+    }
+    free = {"Sarah": True, "Serena": False, "Mia": True}
+    details = {"service": "Initial evaluation", "date": "2030-01-07", "time": "16:00"}  # Monday, Sarah reserved 16:00
+    cal = lambda name: NS(is_slot_available=lambda d, t, m: free[name])
+    assert free_consultant_names(booking, details, cal) == ["Mia"]
+    assert free_consultant_names(booking, {"service": "x"}, cal) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("question,answer", [
+    ("So which consultant will the child be seeing?", None),
+    ("Is there parking at the clinic?", "Parking is free. Reply CONFIRM to book."),
+])
+async def test_telegram_question_keeps_the_summary(monkeypatch, question, answer):
+    from core import main, telegram
+    from core.history import InMemoryHistory
+
+    chat_id = 4243
+    config = json.loads(json.dumps(main.CONFIG))
+    store = PendingBookings(clock=lambda: 0)
+    monkeypatch.setattr(telegram, "PENDING_BOOKINGS", store)
+    monkeypatch.setattr(telegram, "_dashboard_store", None)
+    for name in ("_pending_modifications", "_pending_cancellations", "_pending_consultant_assignments"):
+        monkeypatch.setattr(telegram, name, {})
+    reply = AsyncMock()
+    monkeypatch.setattr(telegram, "_reply_to_message", reply)
+    monkeypatch.setattr(telegram, "_handle_telegram_attendance_confirmation", AsyncMock(return_value=None))
+    monkeypatch.setattr(telegram, "free_consultant_names", lambda *a: ["Sarah", "Serena"])
+    calls = []
+
+    def model(**kwargs):
+        calls.append(kwargs)
+        first_message = kwargs["messages"][0]["content"]
+        ref = lambda label: re.search(label + r": (<PII_[^>]+>)", first_message).group(1)
+        if len(calls) == 1:
+            text = json.dumps({
+                "intent": "booking_draft", "service": "Initial evaluation", "date": "2030-01-07",
+                "time": "10:00", "location": "Clinic", "child_name": ref("Patient"),
+                "child_dob": ref("DOB"), "parent_name": ref("Parent"),
+                "booking_phone": ref("Booking contact phone"), "referral_name": "None",
+                "patient_resides_in_singapore": "yes"})
+        else:
+            text = answer
+        return NS(content=[NS(type="text", text=text)], stop_reason="end_turn")
+
+    monkeypatch.setattr("core.ai.get_client", lambda: NS(messages=NS(create=model)))
+    history = InMemoryHistory(channel="telegram", config=config, knowledge="")
+
+    async def say(text):
+        await telegram._handle_update(
+            {"message": {"from": {"id": chat_id}, "chat": {"id": chat_id, "type": "private"}, "text": text}},
+            client=None, token="", allowed_user_ids={chat_id}, history=history,
+            config=config, knowledge="",
+        )
+
+    await say(FIRST.format(child="Lim Kai En", parent="Ong Mei Lin").replace(
+        "Use my WhatsApp number.", "Booking contact phone: +6591234567"))
+    await say(question)
+    texts = [c.args[3] for c in reply.await_args_list]
+    assert not any("no longer awaiting" in t or "couldn't prepare" in t for t in texts)
+    assert "- Patient: Lim Kai En" in texts[-1] and "reply CONFIRM" in texts[-1]
+    if answer is None:
+        assert "Sarah and Serena" in texts[-1] and len(calls) == 1
+    else:
+        assert texts[-1].startswith("Parking is free.")
+    assert store.get(f"telegram:{chat_id}").awaiting_confirmation

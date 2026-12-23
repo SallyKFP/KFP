@@ -58,6 +58,10 @@ from core.pending_booking import (
     inherit_modification_consultant,
     preserve_observations,
     preserves_pending_booking,
+    answer_with_summary,
+    consultant_question_reply,
+    is_booking_side_question,
+    is_consultant_question,
 )
 from core.rescheduling import is_within_rescheduling_window
 from modules.booking.calendar import (
@@ -73,6 +77,7 @@ from modules.booking.consultants import (
     allocate_consultant,
     configured_consultants,
     consultant_slot_is_reserved,
+    free_consultant_names,
     resolve_consultant,
 )
 from reminders.scheduler import (
@@ -1413,6 +1418,7 @@ async def _handle_update(
         history.add(str(user_id), "assistant", response)
         await _reply_to_message(client, token, chat_id, response)
         return
+    keep_summary_for_question = False
     if booking_prompt and not is_exact_reply(user_text, "CONFIRM"):
         if is_short_acknowledgement(user_text):
             response = (
@@ -1423,8 +1429,19 @@ async def _handle_update(
             history.add(str(user_id), "assistant", response)
             await _reply_to_message(client, token, chat_id, response)
             return
+        if is_consultant_question(user_text) and not pending.details.get("consultant"):
+            free_names = await asyncio.to_thread(
+                free_consultant_names, config.get("booking", {}), pending.details,
+                lambda name: _calendar_client(config, name),
+            )
+            response = consultant_question_reply(pending.details, free_names, pending.summary)
+            history.add(str(user_id), "assistant", response)
+            await _reply_to_message(client, token, chat_id, response)
+            return
         if preserves_pending_booking(user_text):
             await _reply_to_message(client, token, chat_id, BOOKING_NOT_CONFIRMED)
+        elif is_booking_side_question(user_text):
+            keep_summary_for_question = True
         else:
             PENDING_BOOKINGS.invalidate(key)
             await _reply_to_message(
@@ -1567,6 +1584,11 @@ async def _handle_update(
         return
 
     intent, answer = extract_booking_intent(raw_answer)
+    if keep_summary_for_question and not intent:
+        response = answer_with_summary(raw_answer, pending.summary)
+        history.add(str(user_id), "assistant", response)
+        await _reply_to_message(client, token, chat_id, response)
+        return
     if intent and intent.get("intent") == "handover":
         if (
             handover_reason(intent) == "clinical"
