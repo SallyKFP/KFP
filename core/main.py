@@ -100,6 +100,7 @@ from modules.booking.availability import (
 )
 from modules.booking.consultants import (
     allocate_consultant,
+    apply_default_consultant,
     configured_consultants,
     consultant_slot_is_reserved,
     free_consultant_names,
@@ -1922,7 +1923,7 @@ async def _process_message(phone: str, user_text: str, *, message_id: str | None
             HISTORY.add(phone, "assistant", response)
             await WA.send_text(phone, response)
             return
-        if is_consultant_question(user_text) and not pending.details.get("consultant"):
+        if is_consultant_question(user_text):
             free_names = await asyncio.to_thread(
                 free_consultant_names, CONFIG.get("booking", {}), pending.details, _get_calendar_client
             )
@@ -2267,11 +2268,13 @@ async def _process_message(phone: str, user_text: str, *, message_id: str | None
         if not details.get("location") and len(locations) == 1:
             details["location"] = locations[0]["name"]
         assignment_key = _consultant_assignment_key(phone, details)
-        if not modification and not details.get("consultant") and assignment_key is not None:
-            details["consultant"] = _pending_consultant_assignments.get(assignment_key)
         try:
             if modification:
                 inherit_modification_consultant(details, modification, _configured_calendar_consultants())
+            else:
+                await asyncio.to_thread(
+                    apply_default_consultant, CONFIG.get("booking", {}), details, _get_calendar_client
+                )
             pending = PENDING_BOOKINGS.put(
                 key, details, modification, proposed_observations=proposal,
                 timezone=CONFIG.get("client", {}).get("timezone", "UTC"),

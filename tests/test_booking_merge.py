@@ -553,3 +553,97 @@ async def test_telegram_question_keeps_the_summary(monkeypatch, question, answer
     else:
         assert texts[-1].startswith("Parking is free.")
     assert store.get(f"telegram:{chat_id}").awaiting_confirmation
+
+
+# ---- default consultant (Serena unless busy, then Sarah) ------------------------
+
+BOOKING_CFG = {
+    "services": [{"name": "Initial evaluation", "duration_minutes": 60}],
+    "consultants": [
+        {"name": "Consultant Sarah", "calendar_id": "a"},
+        {"name": "Consultant Serena", "calendar_id": "b"},
+    ],
+}
+
+
+def calendars(sarah_free=True, serena_free=True):
+    free = {"Consultant Sarah": sarah_free, "Consultant Serena": serena_free}
+    return lambda name: NS(is_slot_available=lambda d, t, m: free[name])
+
+
+def default_for(details, **free):
+    from modules.booking.consultants import apply_default_consultant
+
+    apply_default_consultant(BOOKING_CFG, details, calendars(**free))
+    return details
+
+
+MONDAY_10 = {"service": "Initial evaluation", "date": "2030-01-07", "time": "10:00"}
+
+
+def test_default_consultant_is_serena():
+    details = default_for(dict(MONDAY_10))
+    assert details["consultant"] == "Consultant Serena" and details["consultant_auto"] == "yes"
+
+
+def test_default_consultant_is_sarah_when_serena_is_busy():
+    assert default_for(dict(MONDAY_10), serena_free=False)["consultant"] == "Consultant Sarah"
+
+
+def test_default_consultant_skips_serena_on_her_reserved_wednesday():
+    details = default_for({**MONDAY_10, "date": "2030-01-09"})  # Wednesday
+    assert details["consultant"] == "Consultant Sarah"
+
+
+def test_nobody_free_asks_for_another_time():
+    with pytest.raises(ValueError, match="isn't available with any consultant"):
+        default_for(dict(MONDAY_10), serena_free=False, sarah_free=False)
+
+
+def test_a_consultant_the_patient_chose_is_kept():
+    details = default_for({**MONDAY_10, "consultant": "Consultant Sarah"})
+    assert details["consultant"] == "Consultant Sarah" and "consultant_auto" not in details
+
+
+def test_unknown_slot_leaves_no_preference():
+    details = default_for({"service": "Initial evaluation"})
+    assert "consultant" not in details
+
+
+@pytest.mark.parametrize("value", ["No preference", "no pref", "any", "Anyone", "either", "None"])
+def test_no_preference_wording_is_not_a_consultant(value):
+    merge = merge_booking_draft(
+        saved_booking(), {"intent": "booking_draft", "consultant": value},
+        recent={}, user_text="no preference",
+    )
+    assert "consultant" not in merge.details
+    out = pending_booking.validate_details({**SAVED, "consultant": value})
+    assert "consultant" not in out
+
+
+def test_automatic_pick_is_made_again_when_the_time_changes():
+    store = PendingBookings(clock=lambda: 0)
+    saved = store.put("k", default_for({**SAVED, "time": "10:00", "date": "2030-01-07"}))
+    assert saved.details["consultant"] == "Consultant Serena"
+    merge = merge_booking_draft(saved, {"intent": "booking_draft", "time": "14:00"}, recent={}, user_text="2pm")
+    assert "consultant" not in merge.details and "consultant_auto" not in merge.details
+    redone = default_for(merge.details, serena_free=False)
+    assert redone["consultant"] == "Consultant Sarah"
+
+
+def test_a_consultant_named_after_the_summary_replaces_the_automatic_one():
+    store = PendingBookings(clock=lambda: 0)
+    saved = store.put("k", default_for(dict(SAVED)))
+    merge = merge_booking_draft(
+        saved, {"intent": "booking_draft", "consultant": "Consultant Sarah"}, recent={}, user_text="Sarah please",
+    )
+    assert merge.details["consultant"] == "Consultant Sarah" and "consultant_auto" not in merge.details
+    assert default_for(merge.details)["consultant"] == "Consultant Sarah"
+
+
+def test_summary_shows_the_consultant_and_the_question_is_answered_from_it():
+    details = default_for(dict(SAVED))
+    summary = PendingBookings(clock=lambda: 0).put("k", details).summary
+    assert "- Consultant: Consultant Serena" in summary
+    reply = pending_booking.consultant_question_reply(details, [], summary)
+    assert reply.startswith("Consultant Serena will see the patient")

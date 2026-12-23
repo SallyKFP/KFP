@@ -1298,15 +1298,20 @@ async def test_telegram_change_requires_new_summary_and_confirmation(monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_telegram_summary_includes_previously_assigned_consultant(monkeypatch, isolated_pending_bookings):
+@pytest.mark.parametrize("serena_free,expected", [(True, "Consultant Serena"), (False, "Consultant Sarah")])
+async def test_telegram_summary_shows_the_default_consultant(
+    monkeypatch, isolated_pending_bookings, serena_free, expected,
+):
     import json
     from core.history import InMemoryHistory
 
-    details = booking_details()
-    assignment_key = telegram._consultant_assignment_key(123, details)
-    telegram._pending_consultant_assignments[assignment_key] = "Consultant One"
+    calendars = {
+        "Consultant Sarah": MagicMock(is_slot_available=MagicMock(return_value=True)),
+        "Consultant Serena": MagicMock(is_slot_available=MagicMock(return_value=serena_free)),
+    }
+    monkeypatch.setattr("core.telegram._calendar_client", lambda config, name=None: calendars[name])
     monkeypatch.setattr("core.telegram.get_ai_response", MagicMock(return_value=json.dumps({
-        "intent": "booking_draft", **details,
+        "intent": "booking_draft", **booking_details(),
     })))
     reply = AsyncMock()
     monkeypatch.setattr("core.telegram._reply_to_message", reply)
@@ -1314,11 +1319,17 @@ async def test_telegram_summary_includes_previously_assigned_consultant(monkeypa
         {"message": {"from": {"id": 123}, "chat": {"id": 123, "type": "private"},
                      "text": "Here are my details"}},
         client=None, token="", allowed_user_ids={123}, history=InMemoryHistory(),
-        config={"modules": {"booking": True}}, knowledge="",
+        config={"modules": {"booking": True}, "booking": {
+            "services": [{"name": "Initial evaluation", "duration_minutes": 60}],
+            "consultants": [
+                {"name": "Consultant Sarah", "calendar_id": "sarah@calendar"},
+                {"name": "Consultant Serena", "calendar_id": "serena@calendar"},
+            ],
+        }}, knowledge="",
     )
-    assert "- Consultant: Consultant One" in reply.await_args.args[3]
-    assert isolated_pending_bookings.get("telegram:123").details["consultant"] == "Consultant One"
-    assert assignment_key not in telegram._pending_consultant_assignments
+    assert f"- Consultant: {expected}" in reply.await_args.args[3]
+    saved = isolated_pending_bookings.get("telegram:123").details
+    assert saved["consultant"] == expected and saved["consultant_auto"] == "yes"
 
 
 @pytest.mark.asyncio
@@ -1584,18 +1595,16 @@ def test_telegram_availability_allocates_available_consultant_without_preference
     telegram._pending_consultant_assignments.pop(assignment_key)
 
 
-def test_allocate_consultant_uses_serena_99_sarah_1_when_both_are_available(monkeypatch):
-    available = [
-        {"name": "Consultant Sarah", "calendar_id": "sarah@calendar"},
-        {"name": "Consultant Serena", "calendar_id": "serena@calendar"},
-    ]
-    choices = MagicMock(return_value=[available[1]])
-    monkeypatch.setattr("modules.booking.consultants.random.choices", choices)
+def test_allocate_consultant_prefers_serena_then_sarah_deterministically():
+    sarah = {"name": "Consultant Sarah", "calendar_id": "sarah@calendar"}
+    serena = {"name": "Consultant Serena", "calendar_id": "serena@calendar"}
+    other = {"name": "Consultant Mia", "calendar_id": "mia@calendar"}
 
-    assigned = allocate_consultant(available)
-
-    assert assigned is available[1]
-    choices.assert_called_once_with(available, weights=[1, 99], k=1)
+    assert allocate_consultant([sarah, serena]) is serena
+    assert allocate_consultant([serena, sarah]) is serena
+    assert allocate_consultant([other, sarah]) is sarah
+    assert allocate_consultant([other]) is other
+    assert allocate_consultant([]) is None
 
 
 def test_telegram_availability_rejects_reserved_consultant_slot_before_calendar_check(

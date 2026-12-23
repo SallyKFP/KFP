@@ -336,8 +336,10 @@ def validate_details(details: dict, *, timezone: str = "UTC") -> dict[str, str]:
     if consultant is not None:
         if not isinstance(consultant, str) or "\n" in consultant or "\r" in consultant:
             raise ValueError("Please provide a valid consultant preference.")
-        if consultant.strip():
+        if consultant.strip() and not _NO_PREFERENCE.fullmatch(consultant.strip()):
             result["consultant"] = consultant.strip()
+            if details.get("consultant_auto") == "yes":
+                result["consultant_auto"] = "yes"
     observations = details.get("observations")
     if observations is not None:
         if not isinstance(observations, str) or not observations.strip() or len(observations) > 1500:
@@ -355,6 +357,12 @@ def validate_details(details: dict, *, timezone: str = "UTC") -> dict[str, str]:
     if result["patient_resides_in_singapore"].casefold() not in {"yes", "no"}:
         raise ValueError("Please confirm whether the patient resides in Singapore (yes or no).")
     return result
+
+
+_NO_PREFERENCE = re.compile(
+    r"(?:no preference|no pref|none|any(?:one)?|either|either one|no|n/?a|not specified|nil)[.!]*",
+    re.IGNORECASE,
+)
 
 
 def format_summary(details: dict[str, str], proposed_observations: str | None = None) -> str:
@@ -486,7 +494,12 @@ def answer_with_summary(answer: str, summary: str) -> str:
 
 def consultant_question_reply(details: dict, free_names: list[str], summary: str) -> str:
     chosen = details.get("consultant")
-    if chosen:
+    if chosen and details.get("consultant_auto") == "yes":
+        answer = (
+            f"{chosen} will see the patient at that date and time. "
+            "If you would prefer a different consultant, tell me their name and I will update the summary."
+        )
+    elif chosen:
         answer = f"The summary below has {chosen} as the consultant."
     else:
         answer = "No consultant has been chosen for this booking yet."
@@ -587,6 +600,10 @@ def merge_booking_draft(
     if saved is None:
         return DraftMerge(details=dict(draft))
     merged = dict(saved.details)
+    if merged.get("consultant_auto") == "yes":
+        # The system picked this one; pick again for the new details unless the patient names one.
+        merged.pop("consultant", None)
+        merged.pop("consultant_auto", None)
     not_given: list[str] = []
     people = recent.get("PERSON", set())
     birth_dates = recent.get("DOB", set())
@@ -652,6 +669,8 @@ def merge_booking_draft(
             else:
                 not_given.append(key)
         elif key == "patient_age_group" and saved.details.get("child_dob"):
+            continue
+        elif key == "consultant" and _NO_PREFERENCE.fullmatch(value):
             continue
         else:
             merged[key] = value
