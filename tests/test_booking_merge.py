@@ -404,6 +404,8 @@ async def test_telegram_time_change_keeps_the_saved_names(monkeypatch, second):
     "How long does the session take?",
     "Do I need to bring anything",
     "What should we wear?",
+    "oh before i do that, can i confirm that the clinic is air conditioned",
+    "Just checking, is there a lift at the clinic",
 ])
 def test_questions_are_side_questions(text):
     assert pending_booking.is_booking_side_question(text)
@@ -803,3 +805,23 @@ def test_prompt_does_not_ask_a_single_known_follow_up_patient_to_confirm_their_n
     assert "use that patient without asking for or confirming the name" in source
     assert "for a follow-up, do not ask: just use them" in source
     assert "ask the patient to confirm reused details" not in source
+
+
+@pytest.mark.asyncio
+async def test_question_with_a_preamble_and_no_question_mark_keeps_the_summary(chat):
+    chat.second = lambda kw, ref: "Yes, the clinic is air conditioned. To book, reply CONFIRM only."
+    await chat.main._process_message(PHONE, FIRST.format(child="Lim Kai En", parent="Ong Mei Lin"))
+    await chat.main._process_message(
+        PHONE, "oh before i do that, can i confirm that the clinic is air conditioned",
+    )
+    texts = [c.args[1] for c in chat.send.await_args_list]
+    assert not any("no longer awaiting" in t or "couldn't prepare" in t for t in texts)
+    assert texts[-1].startswith("Yes, the clinic is air conditioned.")
+    assert "- Patient: Lim Kai En" in texts[-1] and pending(chat).awaiting_confirmation
+
+
+def test_answer_survives_when_there_is_no_summary_to_show():
+    reply = "Yes, the clinic is air conditioned. If you want to book, reply CONFIRM only."
+    out = pending_booking.answer_without_confirm_prompt(reply)
+    assert out == "Yes, the clinic is air conditioned."
+    assert pending_booking.answer_without_confirm_prompt("To book this appointment, reply CONFIRM only.") == ""

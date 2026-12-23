@@ -59,6 +59,7 @@ from core.pending_booking import (
     preserve_observations,
     preserves_pending_booking,
     answer_with_summary,
+    answer_without_confirm_prompt,
     consultant_question_reply,
     is_booking_side_question,
     is_consultant_question,
@@ -1844,7 +1845,8 @@ async def _handle_update(
         answer = (
             f"{BOOKING_NOT_CONFIRMED}\n\n{active.summary}"
             if active and active.awaiting_confirmation
-            else "I couldn't prepare a booking summary yet. Please ask me to review the booking details again."
+            else answer_without_confirm_prompt(answer)
+            or "I couldn't prepare a booking summary yet. Please ask me to review the booking details again."
         )
     history.add(str(user_id), "assistant", answer)
     await _reply_to_message(client, token, chat_id, answer)
