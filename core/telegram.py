@@ -42,11 +42,16 @@ from core.confirmation import (
 )
 from core.dashboard_store import DashboardStore, normalize_phone
 from core.history import get_history
-from core.privacy import PRIVACY_UNAVAILABLE, PrivacyError, remember_calendar_events, warm_privacy
+from core.booking_log import not_given, rejected
+from core.privacy import PRIVACY_UNAVAILABLE, PrivacyError, references_in, remember_calendar_events, warm_privacy
 from core.patient_dates import validate_patient_dob
 from core.pending_booking import (
+    BOOKING_UPDATE_CONTEXT,
     patient_facing_error,
     PENDING_BOOKINGS,
+    merge_booking_draft,
+    messages_since_summary,
+    rejected_field,
     existing_proposal,
     extract_general_observations,
     has_booking_cancellation,
@@ -1546,6 +1551,10 @@ async def _handle_update(
             telegram_live_availability=True,
             privacy_scope=f"telegram:{chat_id}",
             sanitized_user_message=sanitized_user_message,
+            **(
+                {"pending_booking_context": BOOKING_UPDATE_CONTEXT}
+                if pending is not None else {}
+            ),
         )
     except anthropic.APIError:
         logger.error('Claude request failed while handling a Telegram message')
@@ -1579,7 +1588,20 @@ async def _handle_update(
         )
         return
     if intent and intent.get("intent") == "booking_draft":
-        details = dict(intent)
+        recent = (
+            references_in(
+                messages_since_summary(conversation, sanitized_user_message), scope=key,
+            )
+            if pending else {}
+        )
+        merge = merge_booking_draft(pending, intent, recent=recent, user_text=user_text)
+        for field in merge.not_given:
+            not_given(field)
+        if merge.question:
+            history.add(str(user_id), "assistant", merge.question)
+            await _reply_to_message(client, token, chat_id, merge.question)
+            return
+        details = merge.details
         proposal = existing_proposal(details, pending) if pending else extract_general_observations(conversation, user_text)
         preserve_observations(details, pending)
         modification = pending.modification if pending else _pending_modifications.get(chat_id)
@@ -1621,7 +1643,7 @@ async def _handle_update(
             history.add(str(user_id), "assistant", response)
             await _reply_to_message(client, token, chat_id, response)
             return
-        PENDING_BOOKINGS.clear(key)
+        # Keep the saved booking until the new one passes validation (put replaces it).
         locations = config.get("booking", {}).get("locations", [])
         if not details.get("location") and len(locations) == 1:
             details["location"] = locations[0]["name"]
@@ -1636,6 +1658,7 @@ async def _handle_update(
                 timezone=config.get("client", {}).get("timezone", "UTC"),
             )
         except ValueError as exc:
+            rejected(rejected_field(str(exc)))
             response = patient_facing_error(str(exc))
         else:
             response = pending.summary
