@@ -65,6 +65,8 @@ from core.privacy import PRIVACY_UNAVAILABLE, PrivacyError, references_in, remem
 from core.patient_dates import validate_patient_dob
 from core.pending_booking import (
     BOOKING_UPDATE_CONTEXT,
+    NO_SUMMARY_CONTEXT,
+    mentions_confirm_prompt,
     patient_facing_error,
     PENDING_BOOKINGS,
     merge_booking_draft,
@@ -1885,6 +1887,7 @@ async def _process_message(phone: str, user_text: str, *, message_id: str | None
     booking_prompt = pending is not None and pending.awaiting_confirmation
     booking_question = awaiting_booking_information(history)
     keep_summary_for_question = False
+    rebuild_summary = False
     if is_exact_reply(user_text, "APPROVE NOTE"):
         try:
             response = PENDING_BOOKINGS.approve_observations(key).summary
@@ -1910,19 +1913,14 @@ async def _process_message(phone: str, user_text: str, *, message_id: str | None
             await WA.send_text(phone, response)
             return
         pending = PENDING_BOOKINGS.take(key)
-        if pending is None:
-            response = (
-                "There is no active booking summary to confirm. "
-                "Please ask me to prepare a new booking summary."
+        if pending is not None:
+            await _handle_booking_intent(
+                phone, pending.details, "I'm checking your requested appointment.",
+                pending_modification=pending.modification, use_saved_modification=True,
             )
-            HISTORY.add(phone, "assistant", response)
-            await WA.send_text(phone, response)
             return
-        await _handle_booking_intent(
-            phone, pending.details, "I'm checking your requested appointment.",
-            pending_modification=pending.modification, use_saved_modification=True,
-        )
-        return
+        # Nothing saved to confirm: ask the AI to rebuild the summary from the conversation.
+        rebuild_summary = True
     if pending and has_booking_cancellation(user_text):
         PENDING_BOOKINGS.clear(key)
         _delete_pending_modification(phone)
@@ -2158,12 +2156,35 @@ async def _process_message(phone: str, user_text: str, *, message_id: str | None
             )
     if pending is not None:
         ai_kwargs["pending_booking_context"] = BOOKING_UPDATE_CONTEXT
+    if rebuild_summary:
+        ai_kwargs["pending_booking_context"] = NO_SUMMARY_CONTEXT
     ai_response = get_ai_response(
         user_text, history, CONFIG, KNOWLEDGE, **ai_kwargs,
     )
 
     # Check for intent
     intent, visible_response = extract_booking_intent(ai_response)
+    if (
+        not intent
+        and not keep_summary_for_question
+        and not (pending and pending.awaiting_confirmation)
+        and mentions_confirm_prompt(ai_response)
+    ):
+        # The AI talked about confirming but no summary is saved: ask it for the booking again.
+        retry_kwargs = dict(ai_kwargs)
+        retry_kwargs["pending_booking_context"] = NO_SUMMARY_CONTEXT
+        ai_response = get_ai_response(
+            user_text, history, CONFIG, KNOWLEDGE, **retry_kwargs,
+        )
+        intent, visible_response = extract_booking_intent(ai_response)
+    if rebuild_summary and not intent:
+        response = (
+            "There is no active booking summary to confirm. "
+            "Please ask me to prepare a new booking summary."
+        )
+        HISTORY.add(phone, "assistant", response)
+        await WA.send_text(phone, response)
+        return
     if keep_summary_for_question and not intent:
         response = answer_with_summary(ai_response, pending.summary)
         HISTORY.add(phone, "assistant", response)

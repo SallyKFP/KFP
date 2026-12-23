@@ -527,7 +527,11 @@ def is_consultant_question(text: str) -> bool:
     return bool(_CONSULTANT_WORDS.search(text)) and is_booking_side_question(text)
 
 
-_CONFIRM_SENTENCE = re.compile(r"[^.!?\n]*\b(?:reply|send|type)\s+[*'\"`]*confirm\b[^.!?\n]*[.!?]?", re.IGNORECASE)
+_CONFIRM_SENTENCE = re.compile(
+    r"[^.!?\n]*\b(?:reply|send|type)\s+[*'\"`]*confirm\b[^.!?\n]*[.!?]?"
+    r"|[^.!?\n]*\bother repl(?:y|ies)\b[^.!?\n]*\bnot (?:book|confirm)[^.!?\n]*[.!?]?",
+    re.IGNORECASE,
+)
 
 
 def answer_without_confirm_prompt(answer: str) -> str:
@@ -744,3 +748,20 @@ def rejected_field(message: str) -> str:
 
 
 PENDING_BOOKINGS = PendingBookings(redis_factory=_default_redis)
+
+
+NO_SUMMARY_CONTEXT = (
+    "No booking summary is waiting for this patient: the system has none saved, so "
+    "CONFIRM would book nothing. Do not tell the patient to reply CONFIRM and do not "
+    "write a summary yourself. If the patient wants to book or review the booking, emit "
+    "booking_draft now with every detail already given in this conversation (service, "
+    "date, time, location, patient, parent, consultant), and the system will show the "
+    "summary. If a detail is missing, ask only for that detail. If the patient only asked "
+    "a question, answer it."
+)
+
+
+def mentions_confirm_prompt(text: str) -> bool:
+    """True when the AI's reply tells the patient to confirm or looks like a summary."""
+    from core.confirmation import is_booking_confirmation_prompt
+    return is_booking_confirmation_prompt(text) or bool(_CONFIRM_SENTENCE.search(text))
