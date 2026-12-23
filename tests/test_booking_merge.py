@@ -871,3 +871,32 @@ async def test_confirm_with_no_saved_summary_rebuilds_it(chat):
     last = chat.send.await_args.args[1]
     assert last.startswith("Please check these booking details:") and "- Patient: Lim Kai En" in last
     assert "no active booking summary" not in last
+
+
+def test_parent_name_comes_from_the_record_when_the_draft_has_none():
+    details = {k: v for k, v in RETURNING.items() if k != "parent_name"}
+    pending_booking.fill_follow_up_from_record(details, PAST)
+    assert details["parent_name"] == "Ong Mei Lin"
+    typed = dict(RETURNING)
+    pending_booking.fill_follow_up_from_record(typed, PAST)
+    assert typed["parent_name"] == RETURNING["parent_name"]
+
+
+@pytest.mark.asyncio
+async def test_returning_follow_up_needs_only_the_date_when_the_record_has_the_parent(chat, monkeypatch):
+    monkeypatch.setattr(chat.main, "_find_past_events_by_phone", lambda phone: PAST)
+
+    def model(**kwargs):
+        chat.calls.append(kwargs)
+        context = " ".join(str(m["content"]) for m in kwargs["messages"])
+        assert re.search(r"Parent/guardian: <PII_", context)
+        patient = re.search(r"Patient: (<PII_[^>]+>)", context).group(1)
+        draft = {"intent": "booking_draft", "service": "Follow-up intervention", "date": "2030-01-07",
+                 "time": "10:00", "location": "Clinic", "child_name": patient}
+        return NS(content=[NS(type="text", text=json.dumps(draft))], stop_reason="end_turn")
+
+    monkeypatch.setattr("core.ai.get_client", lambda: NS(messages=NS(create=model)))
+    await chat.main._process_message(PHONE, "Please book a follow-up on 2030-01-07 at 10:00")
+    reply = chat.send.await_args.args[1]
+    assert reply.startswith("Please check these booking details:")
+    assert "- Parent: Ong Mei Lin" in reply
