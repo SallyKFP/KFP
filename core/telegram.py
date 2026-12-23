@@ -75,6 +75,7 @@ from modules.booking.availability import (
 )
 from modules.booking.consultants import (
     allocate_consultant,
+    apply_default_consultant,
     configured_consultants,
     consultant_slot_is_reserved,
     free_consultant_names,
@@ -1284,6 +1285,11 @@ async def _handle_update(
         try:
             if modification:
                 inherit_modification_consultant(details, modification, _configured_consultants(config))
+            else:
+                await asyncio.to_thread(
+                    apply_default_consultant, config.get("booking", {}), details,
+                    lambda name: _calendar_client(config, name),
+                )
             pending = PENDING_BOOKINGS.put(
                 key, details, modification, proposed_observations=existing_proposal(details, previous),
                 timezone=config.get("client", {}).get("timezone", "UTC"),
@@ -1429,7 +1435,7 @@ async def _handle_update(
             history.add(str(user_id), "assistant", response)
             await _reply_to_message(client, token, chat_id, response)
             return
-        if is_consultant_question(user_text) and not pending.details.get("consultant"):
+        if is_consultant_question(user_text):
             free_names = await asyncio.to_thread(
                 free_consultant_names, config.get("booking", {}), pending.details,
                 lambda name: _calendar_client(config, name),
@@ -1670,11 +1676,14 @@ async def _handle_update(
         if not details.get("location") and len(locations) == 1:
             details["location"] = locations[0]["name"]
         assignment_key = _consultant_assignment_key(chat_id, details)
-        if not modification and not details.get("consultant") and assignment_key is not None:
-            details["consultant"] = _pending_consultant_assignments.get(assignment_key)
         try:
             if modification:
                 inherit_modification_consultant(details, modification, _configured_consultants(config))
+            else:
+                await asyncio.to_thread(
+                    apply_default_consultant, config.get("booking", {}), details,
+                    lambda name: _calendar_client(config, name),
+                )
             pending = PENDING_BOOKINGS.put(
                 key, details, modification, proposed_observations=proposal,
                 timezone=config.get("client", {}).get("timezone", "UTC"),
