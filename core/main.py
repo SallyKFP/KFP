@@ -60,11 +60,16 @@ from core.followups import (
     patient_message_timestamp,
     send_due_followups,
 )
-from core.privacy import PRIVACY_UNAVAILABLE, PrivacyError, remember_calendar_events, warm_privacy
+from core.booking_log import not_given, rejected
+from core.privacy import PRIVACY_UNAVAILABLE, PrivacyError, references_in, remember_calendar_events, warm_privacy
 from core.patient_dates import validate_patient_dob
 from core.pending_booking import (
+    BOOKING_UPDATE_CONTEXT,
     patient_facing_error,
     PENDING_BOOKINGS,
+    merge_booking_draft,
+    messages_since_summary,
+    rejected_field,
     existing_proposal,
     extract_general_observations,
     has_booking_cancellation,
@@ -2113,6 +2118,8 @@ async def _process_message(phone: str, user_text: str, *, message_id: str | None
                 f"{_slot.get('requested_time', 'not given')}. Use it for the booking draft "
                 "unless they change it."
             )
+    if pending is not None:
+        ai_kwargs["pending_booking_context"] = BOOKING_UPDATE_CONTEXT
     ai_response = get_ai_response(
         user_text, history, CONFIG, KNOWLEDGE, **ai_kwargs,
     )
@@ -2169,7 +2176,20 @@ async def _process_message(phone: str, user_text: str, *, message_id: str | None
         return
 
     if intent and intent.get("intent") == "booking_draft":
-        details = dict(intent)
+        recent = (
+            references_in(
+                messages_since_summary(history, sanitized_user_message), scope=key,
+            )
+            if pending else {}
+        )
+        merge = merge_booking_draft(pending, intent, recent=recent, user_text=user_text)
+        for field in merge.not_given:
+            not_given(field)
+        if merge.question:
+            HISTORY.add(phone, "assistant", merge.question)
+            await WA.send_text(phone, merge.question)
+            return
+        details = merge.details
         proposal = existing_proposal(details, pending) if pending else extract_general_observations(history, user_text)
         preserve_observations(details, pending)
         modification = pending.modification if pending else _get_pending_modification(phone)
@@ -2217,7 +2237,7 @@ async def _process_message(phone: str, user_text: str, *, message_id: str | None
             HISTORY.add(phone, "assistant", response)
             await WA.send_text(phone, response)
             return
-        PENDING_BOOKINGS.clear(key)
+        # Keep the saved booking until the new one passes validation (put replaces it).
         locations = CONFIG.get("booking", {}).get("locations", [])
         if not details.get("location") and len(locations) == 1:
             details["location"] = locations[0]["name"]
@@ -2235,6 +2255,7 @@ async def _process_message(phone: str, user_text: str, *, message_id: str | None
                 timezone=CONFIG.get("client", {}).get("timezone", "UTC"),
             )
         except ValueError as exc:
+            rejected(rejected_field(str(exc)))
             response = patient_facing_error(str(exc))
         else:
             response = pending.summary

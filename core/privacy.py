@@ -18,6 +18,8 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from datetime import datetime
 
+from core.booking_log import dropped_by_privacy
+
 logger = logging.getLogger(__name__)
 
 TTL_SECONDS = 7 * 24 * 60 * 60
@@ -431,6 +433,7 @@ class PreparedRequest:
                     if isinstance(value, str) and value.strip().casefold() in {"none", "no referral"}:
                         restored[key] = "None"
                     elif _is_blank_field(value) or not isinstance(value, str):
+                        dropped_by_privacy(key)
                         restored.pop(key, None)
                     elif TOKEN_LIKE.search(value):
                         # A reference left over from an older conversation.
@@ -438,6 +441,7 @@ class PreparedRequest:
                         if entry and entry["kind"] != "PERSON":
                             raise PrivacyError("wrong_reference_kind")
                     elif not seen_in_conversation(value):
+                        dropped_by_privacy(key)
                         restored.pop(key, None)  # Never book a referrer nobody mentioned.
                     continue
                 if key in {"child_name", "parent_name", "patient_name"} and seen_in_conversation(value):
@@ -447,10 +451,12 @@ class PreparedRequest:
                         isinstance(value, str) and not TOKEN_LIKE.search(value)))):
                     # Blank, placeholder, or model-invented (real patient data is always a
                     # reference). Never forward it: drop it so the app asks the patient.
+                    dropped_by_privacy(key)
                     restored.pop(key, None)
                     continue
                 if _is_blank_field(value):
                     # Not yet collected: drop it instead of rejecting the reply.
+                    dropped_by_privacy(key)
                     restored.pop(key, None)
                     continue
                 reference = value
@@ -488,6 +494,39 @@ class SanitizedText(str):
 def _check_references(text: str, values: dict) -> None:
     if any(match.group() not in values for match in TOKEN_LIKE.finditer(text)):
         raise PrivacyError()
+
+
+def references_in(messages: list, *, scope: str) -> dict[str, set[str]]:
+    """Real values behind the references in already-sanitized messages, by kind.
+
+    Backend use only: the app uses it to tell whether a name, date of birth or phone
+    number was actually given by the patient in these messages. Values never go to the
+    model or the logs. Dates of birth are returned as ISO dates.
+    """
+    tokens = set()
+    for message in messages:
+        content = message.get("content") if isinstance(message, dict) else message
+        if isinstance(content, str):
+            tokens.update(TOKEN_LIKE.findall(content))
+    if not tokens:
+        return {}
+    try:
+        with get_mapping_store().session(scope) as values:
+            entries = [values[token] for token in tokens if token in values]
+    except Exception:
+        raise PrivacyError() from None
+    found: dict[str, set[str]] = {}
+    for entry in entries:
+        kind, value = entry["kind"], entry["value"]
+        if kind == "DOB":
+            try:
+                value = _birth_date_iso(value)
+            except BirthDateClarification:
+                continue
+        elif kind in {"PERSON", "REFERRER"}:
+            value = value.strip().casefold()
+        found.setdefault(kind, set()).add(value)
+    return found
 
 
 def _public_values(detector, config: dict, knowledge: str) -> set[str]:

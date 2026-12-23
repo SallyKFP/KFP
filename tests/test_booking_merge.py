@@ -1,0 +1,395 @@
+import json
+import logging
+import re
+from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock
+
+import pytest
+
+from core import pending_booking
+from core.pending_booking import (
+    PendingBookings,
+    merge_booking_draft,
+    messages_since_summary,
+    rejected_field,
+)
+
+SAVED = {
+    "service": "Initial evaluation", "date": "2030-01-07", "time": "10:00",
+    "child_name": "Lim Kai En", "parent_name": "Ong Mei Lin", "referral_name": "None",
+    "patient_resides_in_singapore": "yes", "location": "Clinic",
+    "child_dob": "2020-05-03", "booking_phone": "+6591234567",
+}
+
+
+def saved_booking():
+    store = PendingBookings(clock=lambda: 0)
+    return store.put("k", dict(SAVED))
+
+
+# ---- merge rules -----------------------------------------------------------
+
+@pytest.mark.parametrize("draft", [
+    {"intent": "booking_draft", "time": "14:00"},
+    {"intent": "booking_draft", "time": "14:00", "child_name": None, "parent_name": ""},
+    {"intent": "booking_draft", "time": "14:00", "child_name": "<PII_PERSON_x>", "parent_name": "the patient"},
+])
+def test_omitted_or_garbled_names_keep_saved_values(draft):
+    merge = merge_booking_draft(saved_booking(), draft, recent={}, user_text="change it to 2pm")
+    assert merge.question is None
+    assert merge.details["time"] == "14:00"
+    assert merge.details["child_name"] == "Lim Kai En"
+    assert merge.details["parent_name"] == "Ong Mei Lin"
+    assert merge.details["child_dob"] == "2020-05-03"
+    assert merge.details["booking_phone"] == "+6591234567"
+
+
+def test_without_a_saved_booking_the_draft_is_used_as_is():
+    draft = {"intent": "booking_draft", **SAVED}
+    assert merge_booking_draft(None, draft, recent={}, user_text="").details == draft
+
+
+def test_parent_name_changes_only_when_the_patient_gave_it():
+    draft = {"intent": "booking_draft", "parent_name": "Tan Ah Mei"}
+    kept = merge_booking_draft(saved_booking(), draft, recent={}, user_text="2pm please")
+    assert kept.details["parent_name"] == "Ong Mei Lin"
+    assert kept.not_given == ("parent_name",)
+    changed = merge_booking_draft(
+        saved_booking(), draft, recent={"PERSON": {"tan ah mei"}}, user_text="parent is Tan Ah Mei",
+    )
+    assert changed.details["parent_name"] == "Tan Ah Mei"
+    assert changed.not_given == ()
+
+
+def test_unrequested_patient_name_is_ignored():
+    merge = merge_booking_draft(
+        saved_booking(), {"intent": "booking_draft", "child_name": "Mary Tan"},
+        recent={}, user_text="2pm please",
+    )
+    assert merge.details["child_name"] == "Lim Kai En"
+    assert merge.not_given == ("child_name",)
+
+
+def test_different_patient_name_asks_and_changes_nothing():
+    merge = merge_booking_draft(
+        saved_booking(), {"intent": "booking_draft", "child_name": "Mary Tan", "time": "14:00"},
+        recent={"PERSON": {"mary tan"}}, user_text="it is for Mary Tan at 2pm",
+    )
+    assert merge.details is None
+    assert "Lim Kai En" in merge.question and "Mary Tan" in merge.question
+    assert "date of birth" in merge.question
+
+
+def test_new_patient_with_new_dob_is_accepted():
+    merge = merge_booking_draft(
+        saved_booking(),
+        {"intent": "booking_draft", "child_name": "Mary Tan", "child_dob": "2019-01-02"},
+        recent={"PERSON": {"mary tan"}, "DOB": {"2019-01-02"}}, user_text="Mary Tan, born 2 Jan 2019",
+    )
+    assert merge.question is None
+    assert merge.details["child_name"] == "Mary Tan"
+    assert merge.details["child_dob"] == "2019-01-02"
+
+
+@pytest.mark.parametrize("new_name,text", [
+    ("Lim Kai Ern", "2pm"),                        # one-letter typo fix
+    ("Lim Kai Xin", "the spelling should be Lim Kai Xin"),
+])
+def test_spelling_correction_is_accepted(new_name, text):
+    merge = merge_booking_draft(
+        saved_booking(), {"intent": "booking_draft", "child_name": new_name},
+        recent={"PERSON": {new_name.casefold()}}, user_text=text,
+    )
+    assert merge.question is None and merge.details["child_name"] == new_name
+
+
+def test_dob_and_phone_change_only_when_given():
+    draft = {"intent": "booking_draft", "child_dob": "2021-01-01", "booking_phone": "+6598765432"}
+    kept = merge_booking_draft(saved_booking(), draft, recent={}, user_text="")
+    assert kept.details["child_dob"] == "2020-05-03" and kept.details["booking_phone"] == "+6591234567"
+    assert kept.not_given == ("child_dob", "booking_phone")
+    changed = merge_booking_draft(
+        saved_booking(), draft,
+        recent={"DOB": {"2021-01-01"}, "PHONE_NUMBER": {"+65 9876 5432"}}, user_text="",
+    )
+    assert changed.details["child_dob"] == "2021-01-01"
+    assert changed.details["booking_phone"] == "+6598765432"
+
+
+def test_messages_since_summary_starts_after_the_last_summary():
+    history = [
+        {"role": "user", "content": "old"},
+        {"role": "assistant", "content": "Please check these booking details:\n- Service: x"},
+        {"role": "user", "content": "newer"},
+        {"role": "assistant", "content": "Anything else?"},
+    ]
+    assert [m["content"] for m in messages_since_summary(history, "now")] == ["newer", "now"]
+
+
+def test_rejected_field_names_the_field_only():
+    assert rejected_field("Please provide a valid Patient.") == "child_name"
+    assert rejected_field("Please provide a valid Parent.") == "parent_name"
+    assert rejected_field("Please provide valid dates (YYYY-MM-DD) and time (HH:MM).") == "date"
+    assert rejected_field("something unexpected") == "other"
+
+
+# ---- Redis-backed store ----------------------------------------------------
+
+class FakeRedis:
+    def __init__(self):
+        self.data, self.ttl = {}, {}
+        self.fail = False
+
+    def _check(self):
+        if self.fail:
+            raise ConnectionError("down")
+
+    def get(self, key):
+        self._check()
+        return self.data.get(key)
+
+    def pttl(self, key):
+        self._check()
+        return self.ttl.get(key, -2) * 1000
+
+    def setex(self, key, seconds, value):
+        self._check()
+        self.data[key], self.ttl[key] = value, seconds
+
+    def delete(self, key):
+        self._check()
+        self.data.pop(key, None)
+
+
+def test_pending_booking_survives_a_restart_through_redis():
+    redis = FakeRedis()
+    before = PendingBookings(clock=lambda: 0, redis_factory=lambda: redis)
+    before.put("whatsapp:6591234567", dict(SAVED))
+    assert all("6591234567" not in key for key in redis.data)  # key is hashed
+    after = PendingBookings(clock=lambda: 0, redis_factory=lambda: redis)  # new process, empty memory
+    record = after.get("whatsapp:6591234567")
+    assert record.details["child_name"] == "Lim Kai En"
+    assert list(redis.ttl.values()) == [24 * 60 * 60]
+    assert after.take("whatsapp:6591234567").details["parent_name"] == "Ong Mei Lin"
+    assert PendingBookings(clock=lambda: 0, redis_factory=lambda: redis).get("whatsapp:6591234567") is None
+
+
+def test_invalidate_and_note_edits_are_persisted():
+    redis = FakeRedis()
+    store = PendingBookings(clock=lambda: 0, redis_factory=lambda: redis)
+    store.put("k", dict(SAVED))
+    store.set_observations("k", "She likes blocks")
+    fresh = PendingBookings(clock=lambda: 0, redis_factory=lambda: redis)
+    assert fresh.get("k").proposed_observations == "She likes blocks"
+    fresh.invalidate("k")
+    assert PendingBookings(clock=lambda: 0, redis_factory=lambda: redis).get("k").awaiting_confirmation is False
+
+
+def test_redis_failure_falls_back_to_memory(caplog):
+    redis = FakeRedis()
+    store = PendingBookings(clock=lambda: 0, redis_factory=lambda: redis)
+    redis.fail = True
+    with caplog.at_level(logging.ERROR):
+        store.put("k", dict(SAVED))
+        assert store.get("k").details["child_name"] == "Lim Kai En"
+    assert "Pending booking store" in caplog.text
+    assert "Lim Kai En" not in caplog.text
+
+
+def test_failed_replacement_keeps_the_old_booking():
+    store = PendingBookings(clock=lambda: 0)
+    store.put("k", dict(SAVED))
+    with pytest.raises(ValueError):
+        store.put("k", {**SAVED, "child_name": ""})
+    assert store.get("k").details["child_name"] == "Lim Kai En"
+
+
+# ---- end to end through the real privacy layer (WhatsApp) -------------------
+
+PHONE = "6591234567"
+FIRST = ("Please book Initial evaluation on 2030-01-07 at 10:00.\nPatient: {child}\nDOB: 2020-05-03\n"
+         "Parent: {parent}\nNo referral. Resides in Singapore. Use my WhatsApp number.")
+
+
+@pytest.fixture
+def chat(monkeypatch, mocker):
+    from core import main
+    from core.history import InMemoryHistory
+
+    config = json.loads(json.dumps(main.CONFIG))
+    monkeypatch.setattr(main, "CONFIG", config)
+    monkeypatch.setattr(main, "KNOWLEDGE", "")
+    monkeypatch.setattr(main, "HISTORY", InMemoryHistory())
+    monkeypatch.setattr(main, "PENDING_BOOKINGS", PendingBookings(clock=lambda: 0))
+    monkeypatch.setattr(main, "_get_pending_payment_redis", lambda: None)
+    for name in ("_pending_modifications", "_pending_cancellations", "_pending_consultant_assignments"):
+        monkeypatch.setattr(main, name, {})
+    monkeypatch.setattr(main, "_dashboard_store", None)
+    monkeypatch.setattr(main, "_find_upcoming_events_by_phone", lambda phone: [])
+    monkeypatch.setattr(main, "_find_past_events_by_phone", lambda phone: [])
+    send = mocker.patch.object(main.WA, "send_text", new_callable=AsyncMock)
+    state = NS(main=main, send=send, calls=[], second=None)
+
+    def model(**kwargs):
+        state.calls.append(kwargs)
+        first_message = kwargs["messages"][0]["content"]
+        ref = lambda label: re.search(label + r": (<PII_[^>]+>)", first_message).group(1)
+        if len(state.calls) == 1:
+            sender = re.search(r"contact reference is (<PII_[^>]+>)", kwargs["system"]).group(1)
+            draft = {"intent": "booking_draft", "service": "Initial evaluation", "date": "2030-01-07",
+                     "time": "10:00", "location": "Clinic", "child_name": ref("Patient"),
+                     "child_dob": ref("DOB"), "parent_name": ref("Parent"), "booking_phone": sender,
+                     "referral_name": "None", "patient_resides_in_singapore": "yes"}
+        else:
+            draft = state.second(kwargs, ref)
+        return NS(content=[NS(type="text", text=json.dumps(draft))], stop_reason="end_turn")
+
+    monkeypatch.setattr("core.ai.get_client", lambda: NS(messages=NS(create=model)))
+    return state
+
+
+def pending(state):
+    return state.main.PENDING_BOOKINGS.get(f"whatsapp:{PHONE}")
+
+
+NAMES = [("Lim Kai En", "Ong Mei Lin"), ("Sidley Wong", "YK Wong")]
+SECOND_REPLIES = {
+    "only_the_change": lambda kw, ref: {"intent": "booking_draft", "time": "14:00"},
+    "names_omitted": lambda kw, ref: {"intent": "booking_draft", "time": "14:00", "service": "Initial evaluation"},
+    "names_null": lambda kw, ref: {"intent": "booking_draft", "time": "14:00", "child_name": None, "parent_name": None},
+    "names_in_plain_words": lambda kw, ref: {"intent": "booking_draft", "time": "14:00",
+                                             "child_name": "the patient", "parent_name": "the parent"},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", SECOND_REPLIES)
+@pytest.mark.parametrize("child,parent", NAMES)
+async def test_time_change_keeps_the_saved_names(chat, mode, child, parent):
+    chat.second = SECOND_REPLIES[mode]
+    await chat.main._process_message(PHONE, FIRST.format(child=child, parent=parent))
+    assert pending(chat).details["child_name"] == child
+    await chat.main._process_message(PHONE, "Can we change it to 2pm instead?")
+    reply = chat.send.await_args.args[1]
+    assert "Please provide a valid" not in reply
+    assert f"- Patient: {child}" in reply and f"- Parent: {parent}" in reply
+    assert "- Time: 14:00" in reply
+    record = pending(chat)
+    assert record.details["time"] == "14:00" and record.details["child_dob"] == "2020-05-03"
+    # The model was told to send only what changed, and never saw a real name.
+    assert "ONLY the fields" in json.dumps(chat.calls[1]["messages"])
+    assert child not in json.dumps(chat.calls[1]["messages"])
+    assert chat.calls[0]["messages"][-1]["content"].count("ONLY the fields") == 0
+
+
+@pytest.mark.asyncio
+async def test_rejected_change_keeps_the_saved_booking(chat, caplog):
+    chat.second = lambda kw, ref: {"intent": "booking_draft", "date": "next tuesday"}
+    await chat.main._process_message(PHONE, FIRST.format(child="Lim Kai En", parent="Ong Mei Lin"))
+    with caplog.at_level(logging.WARNING):
+        await chat.main._process_message(PHONE, "Make it next Tuesday")
+    assert "valid dates" in chat.send.await_args.args[1]
+    record = pending(chat)
+    assert record is not None and record.details["child_name"] == "Lim Kai En"
+    assert record.details["date"] == "2030-01-07"
+    assert "Booking draft rejected, saved booking kept: date" in caplog.text
+    assert "Lim Kai En" not in caplog.text and "Ong Mei Lin" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_dropped_name_is_logged_without_its_value(chat, caplog):
+    # A name the patient never gave is dropped by the privacy layer.
+    chat.second = lambda kw, ref: {"intent": "booking_draft", "time": "14:00",
+                                   "child_name": "Zorp Quill", "parent_name": "Blip Vandel"}
+    await chat.main._process_message(PHONE, FIRST.format(child="Lim Kai En", parent="Ong Mei Lin"))
+    with caplog.at_level(logging.WARNING):
+        await chat.main._process_message(PHONE, "Change it to 2pm")
+    assert "Booking draft field dropped by privacy layer: patient name" in caplog.text
+    assert "Booking draft field dropped by privacy layer: parent name" in caplog.text
+    assert not any(v in caplog.text for v in ("Lim Kai En", "Ong Mei Lin", "Zorp Quill", "Blip Vandel"))
+    assert "- Patient: Lim Kai En" in chat.send.await_args.args[1]
+
+
+@pytest.mark.asyncio
+async def test_ignored_name_is_logged_when_patient_did_not_give_it(chat, caplog):
+    chat.second = SECOND_REPLIES["names_in_plain_words"]
+    await chat.main._process_message(PHONE, FIRST.format(child="Lim Kai En", parent="Ong Mei Lin"))
+    with caplog.at_level(logging.WARNING):
+        await chat.main._process_message(PHONE, "Change it to 2pm")
+    assert "patient did not give it, saved value kept: patient name" in caplog.text
+    assert "Lim Kai En" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_different_patient_name_is_asked_about_not_applied(chat):
+    def second(kw, ref):
+        user = kw["messages"][-1]["content"]
+        return {"intent": "booking_draft", "time": "14:00",
+                "child_name": re.search(r"(<PII_PERSON_[^>]+>)", user).group(1)}
+
+    chat.second = second
+    await chat.main._process_message(PHONE, FIRST.format(child="Lim Kai En", parent="Ong Mei Lin"))
+    await chat.main._process_message(PHONE, "Sorry, the patient is Mary Tan and 2pm please")
+    reply = chat.send.await_args.args[1]
+    assert "different patient" in reply and "Lim Kai En" in reply and "Mary Tan" in reply
+    record = pending(chat)
+    assert record.details["child_name"] == "Lim Kai En" and record.details["time"] == "10:00"
+
+
+# ---- Telegram: same behaviour through its own handler ------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second", [
+    {"intent": "booking_draft", "time": "14:00"},
+    {"intent": "booking_draft", "time": "14:00", "child_name": None, "parent_name": "the parent"},
+])
+async def test_telegram_time_change_keeps_the_saved_names(monkeypatch, second):
+    from core import main, telegram
+    from core.history import InMemoryHistory
+
+    chat_id = 4242
+    config = json.loads(json.dumps(main.CONFIG))
+    store = PendingBookings(clock=lambda: 0)
+    monkeypatch.setattr(telegram, "PENDING_BOOKINGS", store)
+    monkeypatch.setattr(telegram, "_dashboard_store", None)
+    monkeypatch.setattr(telegram, "_pending_modifications", {})
+    monkeypatch.setattr(telegram, "_pending_cancellations", {})
+    monkeypatch.setattr(telegram, "_pending_consultant_assignments", {})
+    reply = AsyncMock()
+    monkeypatch.setattr(telegram, "_reply_to_message", reply)
+    monkeypatch.setattr(telegram, "_handle_telegram_attendance_confirmation", AsyncMock(return_value=None))
+    calls = []
+
+    def model(**kwargs):
+        calls.append(kwargs)
+        first_message = kwargs["messages"][0]["content"]
+        ref = lambda label: re.search(label + r": (<PII_[^>]+>)", first_message).group(1)
+        if len(calls) == 1:
+            draft = {"intent": "booking_draft", "service": "Initial evaluation", "date": "2030-01-07",
+                     "time": "10:00", "location": "Clinic", "child_name": ref("Patient"),
+                     "child_dob": ref("DOB"), "parent_name": ref("Parent"),
+                     "booking_phone": ref("Booking contact phone"), "referral_name": "None",
+                     "patient_resides_in_singapore": "yes"}
+        else:
+            draft = second
+        return NS(content=[NS(type="text", text=json.dumps(draft))], stop_reason="end_turn")
+
+    monkeypatch.setattr("core.ai.get_client", lambda: NS(messages=NS(create=model)))
+    history = InMemoryHistory(channel="telegram", config=config, knowledge="")
+
+    async def say(text):
+        await telegram._handle_update(
+            {"message": {"from": {"id": chat_id}, "chat": {"id": chat_id, "type": "private"}, "text": text}},
+            client=None, token="", allowed_user_ids={chat_id}, history=history,
+            config=config, knowledge="",
+        )
+
+    await say(FIRST.format(child="Lim Kai En", parent="Ong Mei Lin").replace(
+        "Use my WhatsApp number.", "Booking contact phone: +6591234567"))
+    assert store.get(f"telegram:{chat_id}").details["child_name"] == "Lim Kai En"
+    await say("Can we change it to 2pm instead?")
+    summary = reply.await_args.args[3]
+    assert "Please provide a valid" not in summary
+    assert "- Patient: Lim Kai En" in summary and "- Parent: Ong Mei Lin" in summary
+    assert "- Time: 14:00" in summary and "+6591234567" in summary
+    assert "ONLY the fields" in json.dumps(calls[1]["messages"])
