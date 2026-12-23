@@ -693,8 +693,8 @@ def test_details_message_for_follow_up_asks_only_name_dob_and_parent():
     from core import main
 
     follow_up = main._details_required_message("Follow-up intervention")
-    assert "date of birth" in follow_up and "parent" in follow_up
-    assert "referr" not in follow_up and "Singapore" not in follow_up and "service" not in follow_up
+    assert "patient's full name" in follow_up and "parent" in follow_up
+    assert "date of birth" not in follow_up and "referr" not in follow_up and "Singapore" not in follow_up and "service" not in follow_up
     assert "referring" in main._details_required_message("Initial evaluation")
     assert "referring" in main._details_required_message(None)
 
@@ -705,8 +705,8 @@ def test_prompt_limits_the_follow_up_questions():
 
     prompt = build_system_prompt(main.CONFIG, "")
     assert "EXCEPTION for the Follow-up service only" in prompt
-    assert "ask only which patient" in prompt
-    assert "Do not ask for the patient's name, date of birth, referral, residence or contact number" in prompt
+    assert "The patient is already on record" in prompt
+    assert "Never ask for a date of birth, age range, referral, residence or contact number for a follow-up" in prompt
 
 
 PAST = [
@@ -756,9 +756,16 @@ def test_record_never_overrides_what_the_patient_gave_and_ignores_initial_evalua
     assert "patient_age_group" not in initial and "booking_phone" not in initial
 
 
-def test_without_a_record_a_follow_up_still_needs_an_age_range_or_dob():
+def test_a_follow_up_needs_no_age_range_or_dob():
+    record = PendingBookings(clock=lambda: 0).put("k", dict(RETURNING))
+    assert "patient_age_group" not in record.details and "child_dob" not in record.details
+    assert "age range" not in record.summary and "DOB" not in record.summary
+
+
+def test_an_initial_evaluation_still_needs_an_age_range_or_dob():
+    details = {k: v for k, v in SAVED.items() if k != "child_dob"}
     with pytest.raises(ValueError, match="age range or date of birth"):
-        PendingBookings(clock=lambda: 0).put("k", dict(RETURNING))
+        PendingBookings(clock=lambda: 0).put("k", details)
 
 
 @pytest.mark.asyncio

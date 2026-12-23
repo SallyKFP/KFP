@@ -333,7 +333,8 @@ def validate_details(details: dict, *, timezone: str = "UTC") -> dict[str, str]:
         except ValueError as exc:
             raise ValueError("Please provide valid dates (YYYY-MM-DD) and time (HH:MM).") from exc
         validate_patient_dob(result["child_dob"], timezone)
-    else:
+    elif patient_age_group or not is_follow_up_service(result["service"]):
+        # A follow-up patient is already on record here: no date of birth or age range needed.
         result["patient_age_group"] = validate_patient_age_group(patient_age_group)
     booking_phone = details.get("booking_phone")
     if booking_phone is not None:
@@ -411,7 +412,7 @@ def format_summary(details: dict[str, str], proposed_observations: str | None = 
         if key == "child_name":
             if details.get("child_dob"):
                 lines.append(f"- Patient DOB: {details['child_dob']}")
-            elif not default_follow_up:
+            elif not default_follow_up and details.get("patient_age_group"):
                 lines.append(f"- Patient age range: {details['patient_age_group']}")
     if details.get("booking_phone") and not default_follow_up:
         lines.append(f"- Booking contact phone: {details['booking_phone']}")

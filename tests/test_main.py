@@ -2954,6 +2954,53 @@ async def test_booking_intent_uses_confirmed_age_group_without_dob(mocker):
 
 
 @pytest.mark.asyncio
+async def test_follow_up_booking_is_made_without_dob_or_age_group(mocker):
+    from core.main import _handle_booking_intent
+
+    mocker.patch("core.main.CONFIG", {
+        "client": {"name": "Test", "timezone": "Asia/Singapore"},
+        "modules": {"booking": True, "payments": False},
+        "booking": {
+            "business_hours": {"start": "08:00", "end": "18:00"},
+            "services": [{"name": "Follow-up intervention", "duration_minutes": 60, "price": 280}],
+            "locations": [{"name": "Clinic", "address": "Clinic address", "days": ["monday"]}],
+        },
+    })
+    mocker.patch("core.main.HISTORY.add")
+    mocker.patch("core.main._patient_has_upcoming_appointment", return_value=False)
+    mocker.patch(
+        "core.main._save_confirmed_contact_label",
+        new_callable=mocker.AsyncMock,
+    )
+    mock_send = mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
+    mock_calendar = mocker.MagicMock()
+    mock_calendar.is_slot_available.return_value = True
+    mocker.patch("core.main._get_calendar_client", return_value=mock_calendar)
+
+    await _handle_booking_intent(
+        "6591234567",
+        {
+            "intent": "booking_draft",
+            "service": "Follow-up intervention",
+            "location": "Clinic",
+            "date": "2027-03-15",
+            "time": "10:00",
+            "child_name": "Child Example",
+            "parent_name": "Parent Example",
+            "referral_name": "None",
+            "patient_resides_in_singapore": "yes",
+            "booking_phone": "+6591234567",
+        },
+        "Checking the appointment.",
+    )
+
+    mock_calendar.create_event.assert_called_once()
+    assert mock_calendar.create_event.call_args.kwargs["patient_age_group"] == ""
+    assert "child_dob" not in mock_calendar.create_event.call_args.kwargs
+    mock_send.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_booking_intent_routes_non_singapore_resident_to_admin(mocker):
     from core.main import _handle_booking_intent
 

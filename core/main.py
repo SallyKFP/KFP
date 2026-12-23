@@ -148,7 +148,7 @@ _BOOKING_DETAILS_REQUIRED = (
 
 _FOLLOW_UP_DETAILS_REQUIRED = (
     "Before I check appointment times, please provide:\n"
-    "- The patient's full name and date of birth\n"
+    "- The patient's full name\n"
     "- Your full name as the parent or guardian"
 )
 
@@ -157,14 +157,20 @@ def _details_required_message(service: object) -> str:
     return _FOLLOW_UP_DETAILS_REQUIRED if is_follow_up_service(service) else _BOOKING_DETAILS_REQUIRED
 
 
-def _booking_details_provided(history: list[dict], sanitized_user_message) -> bool:
+def _booking_details_provided(
+    history: list[dict], sanitized_user_message, *, follow_up: bool = False,
+) -> bool:
     """True once this conversation holds two names (patient, parent) and a date of birth.
+
+    A follow-up needs only the two names.
 
     Works on privacy references only, so no patient data is read here.
     """
     text = "\n".join(str(message.get("content", "")) for message in history)
     text += "\n" + str(sanitized_user_message or "")
-    return len(set(_PERSON_REFERENCE.findall(text))) >= 2 and bool(_DOB_REFERENCE.search(text))
+    return len(set(_PERSON_REFERENCE.findall(text))) >= 2 and (
+        follow_up or bool(_DOB_REFERENCE.search(text))
+    )
 
 
 
@@ -2317,7 +2323,10 @@ async def _process_message(phone: str, user_text: str, *, message_id: str | None
         and (
             (
                 not returning_patient_context
-                and not _booking_details_provided(history, sanitized_user_message)
+                and not _booking_details_provided(
+                    history, sanitized_user_message,
+                    follow_up=is_follow_up_service(intent.get("service")),
+                )
             )
         )
     ):
@@ -2662,7 +2671,8 @@ async def _handle_booking_intent(
         HISTORY.add(phone, "assistant", error_msg)
         await WA.send_text(phone, error_msg)
         return
-    if not intent.get("child_dob") and not intent.get("patient_age_group"):
+    follow_up = is_follow_up_service(intent.get("service"))
+    if not intent.get("child_dob") and not intent.get("patient_age_group") and not follow_up:
         error_msg = (
             "Please provide the patient's date of birth, or confirm the age range "
             "from the previous appointment."
@@ -2692,6 +2702,8 @@ async def _handle_booking_intent(
             HISTORY.add(phone, "assistant", str(exc))
             await WA.send_text(phone, str(exc))
             return
+    elif follow_up and not intent.get("patient_age_group"):
+        age_group = ""
     else:
         try:
             age_group = validate_patient_age_group(intent.get("patient_age_group"))
