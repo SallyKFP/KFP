@@ -198,3 +198,53 @@ async def test_telegram_cancelling_both_asks_once_then_cancels_both(monkeypatch)
     await send("YES")
     assert [c.args[0] for c in calendar.delete_event.call_args_list] == ["event-1", "event-2"]
     assert reply.await_args.args[3].startswith("Cancelled:")
+
+
+@pytest.mark.parametrize("reply,expected", [
+    ("Please confirm that you want to cancel both appointments:\n1. Initial evaluation", True),
+    ("Thank you. I'm processing the cancellation of both appointments now. I'll confirm once the system has updated them.", True),
+    ("Your appointments have been cancelled.", True),
+    ("You can cancel up to 36 hours before at no charge.", False),
+    ("Our cancellation policy: cancel more than 36 hours ahead.", False),
+])
+def test_claims_cancellation(reply, expected):
+    assert cancel_batch.claims_cancellation(reply) is expected
+
+
+@pytest.mark.parametrize("text,yes,no", [
+    ("YES", True, False), ("yes confirm", True, False), ("Yes, please", True, False),
+    ("confirm", True, False), ("no", False, True), ("yes cancel them", True, False),
+    ("yes but only the first", False, False), ("what about the fee", False, False),
+])
+def test_cancel_yes_no(text, yes, no):
+    assert cancel_batch.is_cancel_yes(text) is yes
+    assert cancel_batch.is_cancel_no(text) is no
+
+
+@pytest.mark.asyncio
+async def test_ai_describing_a_cancellation_never_replaces_the_real_flow(chat):
+    # The screenshot: the AI wrote the confirmation itself and then promised to process it.
+    chat.set_events([_event(1, 100), _event(2, 200)])
+    chat.ai.side_effect = [
+        "Please confirm that you want to cancel both appointments:\n1. Initial evaluation\n2. Follow-up",
+        "Thank you. I'm processing the cancellation of both appointments now. I'll confirm once the system has updated them.",
+    ]
+    await chat.main._process_message(PHONE, "cancel both")
+    listed = texts(chat)[-1]
+    assert "I found these appointments" in listed and "or \"all\"" in listed
+    await chat.main._process_message(PHONE, "both")
+    assert "cancel these 2 appointments" in texts(chat)[-1]
+    chat.calendar.delete_event.assert_not_called()
+    await chat.main._process_message(PHONE, "yes confirm")
+    assert [c.args[0] for c in chat.calendar.delete_event.call_args_list] == ["event-1", "event-2"]
+    assert texts(chat)[-1].startswith("Cancelled:")
+    assert chat.ai.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_a_false_promise_is_replaced_even_with_nothing_pending(chat):
+    chat.set_events([_event(1, 100), _event(2, 200)])
+    chat.ai.side_effect = ["Thank you. I'm processing the cancellation now."]
+    await chat.main._process_message(PHONE, "yes confirm")
+    assert "processing" not in texts(chat)[-1]
+    assert "I found these appointments" in texts(chat)[-1]

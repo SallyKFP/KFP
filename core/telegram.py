@@ -1498,11 +1498,11 @@ async def _handle_update(
         and len(pending_cancellations) > 1
         and pending_cancellations[0].get("cancel_batch")
     ):
-        if is_exact_reply(user_text, "YES"):
+        if cancel_batch.is_cancel_yes(user_text):
             response = await _handle_telegram_cancel_batch_confirmed(client, token, chat_id, config)
             history.add(str(user_id), "assistant", response)
             return
-        if is_exact_reply(user_text, "NO"):
+        if cancel_batch.is_cancel_no(user_text):
             _pending_cancellations.pop(chat_id, None)
             response = "Understood. Your appointments remain booked. Nothing has been cancelled."
             history.add(str(user_id), "assistant", response)
@@ -1933,6 +1933,18 @@ async def _handle_update(
         await _reply_to_message(client, token, chat_id, response)
         return
 
+    if (
+        not intent
+        and config.get("modules", {}).get("booking")
+        and not pending_cancellations
+        and cancel_batch.claims_cancellation(answer)
+    ):
+        # The AI talked about cancelling without asking the app to: look up the real appointments.
+        response = await _handle_telegram_cancellation_request(
+            client, token, chat_id, config, "I'll look up your appointments.",
+        )
+        history.add(str(user_id), "assistant", response)
+        return
     if BOOKING_CONFIRMATION_WORDS.search(answer):
         answer = (
             "I can't confirm this appointment yet. Please share the requested booking "
