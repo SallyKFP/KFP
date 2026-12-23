@@ -30,6 +30,7 @@ from core.handover import (
     pause_dashboard_for_handover,
     StaffHandoverRequired,
 )
+from core import cancel_batch
 from core.confirmation import (
     BOOKING_CONFIRMATION_INSTRUCTION,
     BOOKING_NOT_CONFIRMED,
@@ -884,6 +885,8 @@ async def _handle_telegram_cancellation_request(
     else:
         if rebook_from_scratch:
             events = [{**event, "rebook_from_scratch": True} for event in events]
+        if len(events) > 1:
+            events = [{**event, "cancel_list": True} for event in events]
         _pending_cancellations[chat_id] = events
         if len(events) == 1:
             event = events[0]
@@ -903,10 +906,13 @@ async def _handle_telegram_cancellation_request(
                     f" with {event['consultant']}" if event.get("consultant") else ""
                 )
                 lines.append(
-                    f"{index}. *{event['summary']}* â€” {event['date']} at "
+                    f"{index}. *{event['summary']}* - {event['date']} at "
                     f"{event['time']}{consultant_text}"
                 )
-            lines.append("\nWhich one would you like to cancel?")
+            lines.append(
+                "\nWhich one would you like to cancel? Reply with a number, several "
+                "numbers such as 1 and 2, or \"all\"."
+            )
             response = "\n".join(lines)
     await _reply_to_message(client, token, chat_id, response)
     return response
@@ -927,11 +933,17 @@ async def _handle_telegram_cancellation_confirmed(
         )
     else:
         try:
-            event_index = int(intent.get("event_index", 1))
+            event_index = int(intent.get("event_index", 1 if len(events) == 1 else 0))
         except (TypeError, ValueError):
-            event_index = 1
-        if event_index < 1 or event_index > len(events):
-            response = f"Please choose an appointment number from 1 to {len(events)}."
+            event_index = 0
+        if events[0].get("cancel_batch"):
+            # Several appointments are waiting for one YES: never cancel just one of them.
+            response = cancel_batch.confirm_message(events, config.get("client", {}).get("timezone", "UTC"))
+        elif event_index < 1 or event_index > len(events):
+            response = (
+                f"Which appointment would you like to cancel? Reply with a number from 1 to "
+                f"{len(events)}, several numbers such as 1 and 2, or \"all\"."
+            )
         else:
             event = events[event_index - 1]
             try:
@@ -951,6 +963,29 @@ async def _handle_telegram_cancellation_confirmed(
                     "all booking details again; I will show the complete details for "
                     "you to confirm."
                 )
+    await _reply_to_message(client, token, chat_id, response)
+    return response
+
+
+async def _handle_telegram_cancel_batch_confirmed(
+    client: httpx.AsyncClient,
+    token: str,
+    chat_id: int,
+    config: dict,
+) -> str:
+    """The patient said YES to cancelling the saved batch: cancel each, report each."""
+    events = _pending_cancellations.get(chat_id, [])
+    cancelled, failed = [], []
+    for event in events:
+        try:
+            calendar = _calendar_client_for_event(config, event)
+            await asyncio.to_thread(calendar.delete_event, event["id"])
+            cancelled.append(event)
+        except Exception:
+            logger.error('Telegram appointment cancellation failed')
+            failed.append(event)
+    _pending_cancellations.pop(chat_id, None)
+    response = cancel_batch.results_message(cancelled, failed)
     await _reply_to_message(client, token, chat_id, response)
     return response
 
@@ -1000,7 +1035,7 @@ async def _handle_telegram_modification_request(
                 f" with {event['consultant']}" if event.get("consultant") else ""
             )
             lines.append(
-                f"{index}. *{event['summary']}* â€” {event['date']} at "
+                f"{index}. *{event['summary']}* - {event['date']} at "
                 f"{event['time']}{consultant_text}"
             )
         response = "\n".join(lines)
@@ -1458,6 +1493,37 @@ async def _handle_update(
                 "If the details change, I'll show you a new summary to confirm.",
             )
     pending_cancellations = _pending_cancellations.get(chat_id, [])
+    if (
+        not (booking_prompt or booking_question)
+        and len(pending_cancellations) > 1
+        and pending_cancellations[0].get("cancel_batch")
+    ):
+        if is_exact_reply(user_text, "YES"):
+            response = await _handle_telegram_cancel_batch_confirmed(client, token, chat_id, config)
+            history.add(str(user_id), "assistant", response)
+            return
+        if is_exact_reply(user_text, "NO"):
+            _pending_cancellations.pop(chat_id, None)
+            response = "Understood. Your appointments remain booked. Nothing has been cancelled."
+            history.add(str(user_id), "assistant", response)
+            await _reply_to_message(client, token, chat_id, response)
+            return
+    if (
+        not (booking_prompt or booking_question)
+        and len(pending_cancellations) > 1
+        and pending_cancellations[0].get("cancel_list")
+        and not pending_cancellations[0].get("cancel_batch")
+    ):
+        picked = cancel_batch.parse_selection(user_text, len(pending_cancellations))
+        if picked and len(picked) > 1:
+            chosen = [{**pending_cancellations[i - 1], "cancel_batch": True} for i in picked]
+            _pending_cancellations[chat_id] = chosen
+            response = cancel_batch.confirm_message(
+                chosen, config.get("client", {}).get("timezone", "UTC"),
+            )
+            history.add(str(user_id), "assistant", response)
+            await _reply_to_message(client, token, chat_id, response)
+            return
     if (
         not (booking_prompt or booking_question)
         and len(pending_cancellations) == 1
