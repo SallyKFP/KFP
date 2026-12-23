@@ -374,7 +374,7 @@ def validate_details(details: dict, *, timezone: str = "UTC") -> dict[str, str]:
 
 
 def fill_follow_up_from_record(details: dict, past_events: list[dict]) -> None:
-    """For a follow-up, take the age range and contact number from the patient's last appointment.
+    """For a follow-up, take the age range, contact number and parent name from the patient's last appointment.
 
     Only the patient named in the booking is matched, and only values the patient already
     gave for that earlier appointment are used (changes ``details``).
@@ -392,6 +392,8 @@ def fill_follow_up_from_record(details: dict, past_events: list[dict]) -> None:
         details["patient_age_group"] = event["patient_age_group"]
     if not details.get("booking_phone") and event.get("booking_phone"):
         details["booking_phone"] = event["booking_phone"]
+    if not str(details.get("parent_name") or "").strip() and event.get("parent_name"):
+        details["parent_name"] = event["parent_name"]
 
 
 _NO_PREFERENCE = re.compile(
