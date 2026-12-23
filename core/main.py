@@ -1968,10 +1968,10 @@ async def _process_message(phone: str, user_text: str, *, message_id: str | None
         and len(pending_cancellations) > 1
         and pending_cancellations[0].get("cancel_batch")
     ):
-        if is_exact_reply(user_text, "YES"):
+        if cancel_batch.is_cancel_yes(user_text):
             await _handle_cancel_batch_confirmed(phone)
             return
-        if is_exact_reply(user_text, "NO"):
+        if cancel_batch.is_cancel_no(user_text):
             _delete_pending_cancellation(phone)
             response = "Understood. Your appointments remain booked. Nothing has been cancelled."
             HISTORY.add(phone, "assistant", response)
@@ -2491,6 +2491,17 @@ async def _process_message(phone: str, user_text: str, *, message_id: str | None
             HISTORY.add(phone, "assistant", visible_response or ai_response)
             await WA.send_text(phone, visible_response or ai_response)
     else:
+        if (
+            not intent
+            and CONFIG.get("modules", {}).get("booking")
+            and not pending_cancellations
+            and not pending_modification
+            and cancel_batch.claims_cancellation(ai_response)
+        ):
+            # The AI talked about cancelling without asking the app to. Never let that
+            # stand: the app looks up the real appointments and asks the patient itself.
+            await _handle_cancellation_request(phone, "I'll look up your appointments.")
+            return
         response = visible_response if intent else ai_response
         if (
             is_booking_confirmation_prompt(response)

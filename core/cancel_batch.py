@@ -84,3 +84,35 @@ def results_message(cancelled: list[dict], failed: list[dict]) -> str:
             "I will show the complete details for you to confirm.",
         ]
     return "\n".join(lines)
+
+
+_YES_WORDS = re.compile(
+    r"\s*(?:yes|yeah|yep|yup|confirm|confirmed|ok|okay|sure|please)"
+    r"(?:[\s,.!]+(?:yes|yeah|confirm|confirmed|please|proceed|go ahead|do it|cancel(?: them| both| all)?))*[.!]*\s*",
+    re.IGNORECASE,
+)
+_NO_WORDS = re.compile(r"\s*(?:no|nope|nah|don'?t|do not|never ?mind|keep them|stop)[.!]*\s*", re.IGNORECASE)
+
+
+def is_cancel_yes(text: str) -> bool:
+    """A plain "yes", "yes confirm" or "yes please" to the app's own cancel question."""
+    return bool(_YES_WORDS.fullmatch(text))
+
+
+def is_cancel_no(text: str) -> bool:
+    return bool(_NO_WORDS.fullmatch(text))
+
+
+_CLAIM = re.compile(
+    r"\bcancel\w*\b.{0,120}\b(?:processing|in progress|being processed|updated|done|complete[d]?|"
+    r"i['\u2019]?ll confirm|i will confirm|has been|have been|now)\b"
+    r"|\b(?:processing|cancelling|canceling)\b.{0,60}\bcancel\w*\b"
+    r"|\b(?:has|have|is|are|been|now)\s+(?:been\s+|now\s+)?cancel(?:led|ed)\b"
+    r"|\bplease confirm that you want to cancel\b",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def claims_cancellation(reply: str) -> bool:
+    """The AI wrote about cancelling as if it were doing it, without asking the app to."""
+    return bool(_CLAIM.search(reply))
