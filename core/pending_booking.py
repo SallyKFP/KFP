@@ -301,7 +301,20 @@ def patient_facing_error(message: str) -> str:
     return message
 
 
+_FOLLOW_UP = re.compile(r"\bfollow[- ]?up\b", re.IGNORECASE)
+
+
+def is_follow_up_service(service: object) -> bool:
+    return isinstance(service, str) and bool(_FOLLOW_UP.search(service))
+
+
 def validate_details(details: dict, *, timezone: str = "UTC") -> dict[str, str]:
+    if is_follow_up_service(details.get("service")):
+        # A follow-up patient has already been seen here: no referral or residence questions.
+        details = dict(details)
+        for key, default in (("referral_name", "None"), ("patient_resides_in_singapore", "yes")):
+            if not isinstance(details.get(key), str) or not details[key].strip():
+                details[key] = default
     result = {}
     for key, label in BOOKING_FIELDS:
         value = details.get(key)
@@ -367,7 +380,12 @@ _NO_PREFERENCE = re.compile(
 
 def format_summary(details: dict[str, str], proposed_observations: str | None = None) -> str:
     lines = ["Please check these booking details:"]
+    default_follow_up = is_follow_up_service(details.get("service"))
     for key, label in BOOKING_FIELDS:
+        if default_follow_up and (key, details[key].casefold()) in {
+            ("referral_name", "none"), ("patient_resides_in_singapore", "yes"),
+        }:
+            continue
         lines.append(f"- {label}: {details[key]}")
         if key == "child_name":
             age_detail = (

@@ -647,3 +647,62 @@ def test_summary_shows_the_consultant_and_the_question_is_answered_from_it():
     assert "- Consultant: Consultant Serena" in summary
     reply = pending_booking.consultant_question_reply(details, [], summary)
     assert reply.startswith("Consultant Serena will see the patient")
+
+
+# ---- follow-up appointments need fewer details ----------------------------------
+
+FOLLOW_UP = {
+    "service": "Follow-up intervention", "date": "2030-01-07", "time": "10:00",
+    "child_name": "Lim Kai En", "parent_name": "Ong Mei Lin", "location": "Clinic",
+    "child_dob": "2020-05-03", "booking_phone": "+6591234567",
+}
+
+
+def test_follow_up_needs_no_referral_or_residence():
+    summary = PendingBookings(clock=lambda: 0).put("k", dict(FOLLOW_UP))
+    assert summary.details["referral_name"] == "None"
+    assert summary.details["patient_resides_in_singapore"] == "yes"
+    assert "Referral" not in summary.summary and "resides" not in summary.summary
+    assert "- Patient: Lim Kai En" in summary.summary and "- Parent: Ong Mei Lin" in summary.summary
+
+
+@pytest.mark.parametrize("blank", [None, "", "  "])
+def test_follow_up_blank_referral_and_residence_use_defaults(blank):
+    out = pending_booking.validate_details(
+        {**FOLLOW_UP, "referral_name": blank, "patient_resides_in_singapore": blank}
+    )
+    assert out["referral_name"] == "None" and out["patient_resides_in_singapore"] == "yes"
+
+
+def test_follow_up_keeps_a_referral_the_patient_gave():
+    record = PendingBookings(clock=lambda: 0).put("k", {**FOLLOW_UP, "referral_name": "Dr Tan"})
+    assert "- Referral: Dr Tan" in record.summary
+
+
+def test_initial_evaluation_still_needs_referral_and_residence():
+    details = {k: v for k, v in SAVED.items() if k not in {"referral_name", "patient_resides_in_singapore"}}
+    with pytest.raises(ValueError, match="Referral"):
+        pending_booking.validate_details(details)
+    with pytest.raises(ValueError, match="Patient"):
+        pending_booking.validate_details({**FOLLOW_UP, "child_name": ""})
+    with pytest.raises(ValueError, match="Parent"):
+        pending_booking.validate_details({**FOLLOW_UP, "parent_name": ""})
+
+
+def test_details_message_for_follow_up_asks_only_name_dob_and_parent():
+    from core import main
+
+    follow_up = main._details_required_message("Follow-up intervention")
+    assert "date of birth" in follow_up and "parent" in follow_up
+    assert "referr" not in follow_up and "Singapore" not in follow_up and "service" not in follow_up
+    assert "referring" in main._details_required_message("Initial evaluation")
+    assert "referring" in main._details_required_message(None)
+
+
+def test_prompt_limits_the_follow_up_questions():
+    from core import main
+    from core.ai import build_system_prompt
+
+    prompt = build_system_prompt(main.CONFIG, "")
+    assert "EXCEPTION for the Follow-up service only" in prompt
+    assert "Always ask for the date of birth for a follow-up" in prompt

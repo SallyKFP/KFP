@@ -73,6 +73,7 @@ from core.pending_booking import (
     existing_proposal,
     extract_general_observations,
     has_booking_cancellation,
+    is_follow_up_service,
     inherit_modification_consultant,
     preserve_observations,
     preserves_pending_booking,
@@ -142,6 +143,17 @@ _BOOKING_DETAILS_REQUIRED = (
     "- Whether the patient resides in Singapore\n"
     "- The referring person's name, or confirm that there is no referral"
 )
+
+
+_FOLLOW_UP_DETAILS_REQUIRED = (
+    "Before I check appointment times, please provide:\n"
+    "- The patient's full name and date of birth\n"
+    "- Your full name as the parent or guardian"
+)
+
+
+def _details_required_message(service: object) -> str:
+    return _FOLLOW_UP_DETAILS_REQUIRED if is_follow_up_service(service) else _BOOKING_DETAILS_REQUIRED
 
 
 def _booking_details_provided(history: list[dict], sanitized_user_message) -> bool:
@@ -2299,13 +2311,26 @@ async def _process_message(phone: str, user_text: str, *, message_id: str | None
     if (
         intent
         and intent.get("intent") in {"availability_check", "availability_range_check"}
-        and not returning_patient_context
         and not _get_pending_modification(phone)
-        and not _booking_details_provided(history, sanitized_user_message)
+        and (
+            (
+                not returning_patient_context
+                and not _booking_details_provided(history, sanitized_user_message)
+            )
+            or (
+                # A follow-up always needs the date of birth: only an age range is on record.
+                is_follow_up_service(intent.get("service"))
+                and not _DOB_REFERENCE.search(
+                    "\n".join(str(m.get("content", "")) for m in history)
+                    + "\n" + str(sanitized_user_message or "")
+                )
+            )
+        )
     ):
         # No calendar check until the basic booking details have been given.
-        HISTORY.add(phone, "assistant", _BOOKING_DETAILS_REQUIRED)
-        await WA.send_text(phone, _BOOKING_DETAILS_REQUIRED)
+        required = _details_required_message(intent.get("service"))
+        HISTORY.add(phone, "assistant", required)
+        await WA.send_text(phone, required)
         return
 
     if intent and intent.get("intent") == "availability_check":
