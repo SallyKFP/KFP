@@ -43,6 +43,7 @@ from core.handover import (
     pause_dashboard_for_handover,
 )
 from core.dashboard_store import ContextGapError, DashboardStore, normalize_phone
+from core import cancel_batch
 from core.confirmation import (
     BOOKING_CONFIRMATION_INSTRUCTION,
     BOOKING_NOT_CONFIRMED,
@@ -1964,6 +1965,38 @@ async def _process_message(phone: str, user_text: str, *, message_id: str | None
     pending_cancellations = _get_pending_cancellation(phone) or []
     if (
         not (booking_prompt or booking_question)
+        and len(pending_cancellations) > 1
+        and pending_cancellations[0].get("cancel_batch")
+    ):
+        if is_exact_reply(user_text, "YES"):
+            await _handle_cancel_batch_confirmed(phone)
+            return
+        if is_exact_reply(user_text, "NO"):
+            _delete_pending_cancellation(phone)
+            response = "Understood. Your appointments remain booked. Nothing has been cancelled."
+            HISTORY.add(phone, "assistant", response)
+            await WA.send_text(phone, response)
+            return
+    if (
+        not (booking_prompt or booking_question)
+        and len(pending_cancellations) > 1
+        and pending_cancellations[0].get("cancel_list")
+        and not pending_cancellations[0].get("cancel_batch")
+    ):
+        picked = cancel_batch.parse_selection(user_text, len(pending_cancellations))
+        if picked and len(picked) > 1:
+            chosen = [
+                {**pending_cancellations[i - 1], "cancel_batch": True} for i in picked
+            ]
+            _save_pending_cancellation(phone, chosen)
+            response = cancel_batch.confirm_message(
+                chosen, CONFIG.get("client", {}).get("timezone", "UTC"),
+            )
+            HISTORY.add(phone, "assistant", response)
+            await WA.send_text(phone, response)
+            return
+    if (
+        not (booking_prompt or booking_question)
         and len(pending_cancellations) == 1
         and pending_cancellations[0].get("rebook_from_scratch")
         and is_exact_reply(user_text, "YES")
@@ -3329,6 +3362,8 @@ async def _handle_cancellation_request(
 
     if rebook_from_scratch:
         events = [{**event, "rebook_from_scratch": True} for event in events]
+    if len(events) > 1:
+        events = [{**event, "cancel_list": True} for event in events]
     _save_pending_cancellation(phone, events)
 
     if len(events) == 1:
@@ -3339,16 +3374,18 @@ async def _handle_cancellation_request(
             f"*{e['summary']}*\n"
             f"Date: {e['date']}\n"
             f"Time: {e['time']}\n"
-            f"Location: {e['location']}\n\n"
-            f"Do you confirm you want to cancel it?"
+            + (f"Location: {e['location']}\n" if e.get("location") else "")
+            + "\nDo you confirm you want to cancel it?"
         )
     else:
         lines = [f"{visible_response}\n\nI found these appointments:\n"]
         for i, e in enumerate(events, 1):
-            lines.append(
-                f"{i}. *{e['summary']}* — {e['date']} at {e['time']} at {e['location']}"
-            )
-        lines.append("\nWhich one would you like to cancel?")
+            where = f" at {e['location']}" if e.get("location") else ""
+            lines.append(f"{i}. *{e['summary']}* — {e['date']} at {e['time']}{where}")
+        lines.append(
+            "\nWhich one would you like to cancel? Reply with a number, several "
+            "numbers such as 1 and 2, or \"all\"."
+        )
         msg = "\n".join(lines)
 
     HISTORY.add(phone, "assistant", msg)
@@ -3368,14 +3405,23 @@ async def _handle_cancellation_confirmed(phone: str, intent: dict, visible_respo
         await WA.send_text(phone, msg)
         return
 
-    event_index = intent.get("event_index", 1)
+    if events[0].get("cancel_batch"):
+        # Several appointments are waiting for one YES: never cancel just one of them.
+        msg = cancel_batch.confirm_message(events, CONFIG.get("client", {}).get("timezone", "UTC"))
+        HISTORY.add(phone, "assistant", msg)
+        await WA.send_text(phone, msg)
+        return
+
     try:
-        event_index = int(event_index)
+        event_index = int(intent.get("event_index", 1 if len(events) == 1 else 0))
     except (TypeError, ValueError):
-        event_index = 1
+        event_index = 0
 
     if event_index < 1 or event_index > len(events):
-        msg = f"Invalid number. Please choose a number from 1 to {len(events)}."
+        msg = (
+            f"Which appointment would you like to cancel? Reply with a number from 1 to "
+            f"{len(events)}, several numbers such as 1 and 2, or \"all\"."
+        )
         HISTORY.add(phone, "assistant", msg)
         await WA.send_text(phone, msg)
         return
@@ -3398,6 +3444,28 @@ async def _handle_cancellation_confirmed(phone: str, intent: dict, visible_respo
         logger.error('Appointment cancellation failed')
         msg = "There was a problem cancelling the appointment. Please contact us directly."
 
+    HISTORY.add(phone, "assistant", msg)
+    await WA.send_text(phone, msg)
+
+
+async def _handle_cancel_batch_confirmed(phone: str) -> None:
+    """The patient said YES to cancelling the saved batch: cancel each, report each."""
+    events = _get_pending_cancellation(phone) or []
+    cancelled, failed = [], []
+    for event in events:
+        try:
+            cal = _calendar_client_for_event(event)
+            if cal is None:
+                raise RuntimeError("The booking module is not available.")
+            cal.delete_event(event["id"])
+            cancelled.append(event)
+        except Exception:
+            logger.error('Appointment cancellation failed')
+            failed.append(event)
+    _delete_pending_cancellation(phone)
+    if cancelled:
+        logger.info('Several appointments cancelled')
+    msg = cancel_batch.results_message(cancelled, failed)
     HISTORY.add(phone, "assistant", msg)
     await WA.send_text(phone, msg)
 

@@ -1482,6 +1482,7 @@ def build_system_prompt(
             "If the system shows the appointments and the user confirms which one to cancel, respond with:",
             '{"intent": "cancellation_confirmed", "event_index": <appointment number>}',
             "If the user says 'yes' and there is only one appointment, use event_index: 1.",
+            "If the system lists several appointments and the user does not clearly name one number, do not guess and never default to appointment 1: ask which appointment. The system itself handles 'all', 'both' and several numbers such as '1 and 2' by asking the user to confirm once, so do not emit cancellation_confirmed for those.",
             "",
             "MODIFICATIONS:",
             "When the user wants to change, modify, move or reschedule an appointment, explain the policy for the existing appointment's day before proceeding, then respond with:",
