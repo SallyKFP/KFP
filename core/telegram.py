@@ -47,6 +47,8 @@ from core.privacy import PRIVACY_UNAVAILABLE, PrivacyError, references_in, remem
 from core.patient_dates import validate_patient_dob
 from core.pending_booking import (
     BOOKING_UPDATE_CONTEXT,
+    NO_SUMMARY_CONTEXT,
+    mentions_confirm_prompt,
     patient_facing_error,
     PENDING_BOOKINGS,
     merge_booking_draft,
@@ -1591,6 +1593,33 @@ async def _handle_update(
         return
 
     intent, answer = extract_booking_intent(raw_answer)
+    if (
+        not intent
+        and not keep_summary_for_question
+        and not (pending and pending.awaiting_confirmation)
+        and mentions_confirm_prompt(raw_answer)
+    ):
+        # The AI talked about confirming but no summary is saved: ask it for the booking again.
+        try:
+            raw_answer = await asyncio.to_thread(
+                get_ai_response,
+                user_text,
+                conversation,
+                config,
+                knowledge,
+                telegram_live_availability=True,
+                privacy_scope=f"telegram:{chat_id}",
+                sanitized_user_message=sanitized_user_message,
+                pending_booking_context=NO_SUMMARY_CONTEXT,
+            )
+        except anthropic.APIError:
+            logger.error('Claude request failed while handling a Telegram message')
+            await _reply_to_message(
+                client, token, chat_id,
+                "Sorry, I couldn't generate a reply just now. Please try again.",
+            )
+            return
+        intent, answer = extract_booking_intent(raw_answer)
     if keep_summary_for_question and not intent:
         response = answer_with_summary(raw_answer, pending.summary)
         history.add(str(user_id), "assistant", response)

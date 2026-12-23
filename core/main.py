@@ -65,6 +65,8 @@ from core.privacy import PRIVACY_UNAVAILABLE, PrivacyError, references_in, remem
 from core.patient_dates import validate_patient_dob
 from core.pending_booking import (
     BOOKING_UPDATE_CONTEXT,
+    NO_SUMMARY_CONTEXT,
+    mentions_confirm_prompt,
     patient_facing_error,
     PENDING_BOOKINGS,
     merge_booking_draft,
@@ -2164,6 +2166,19 @@ async def _process_message(phone: str, user_text: str, *, message_id: str | None
 
     # Check for intent
     intent, visible_response = extract_booking_intent(ai_response)
+    if (
+        not intent
+        and not keep_summary_for_question
+        and not (pending and pending.awaiting_confirmation)
+        and mentions_confirm_prompt(ai_response)
+    ):
+        # The AI talked about confirming but no summary is saved: ask it for the booking again.
+        retry_kwargs = dict(ai_kwargs)
+        retry_kwargs["pending_booking_context"] = NO_SUMMARY_CONTEXT
+        ai_response = get_ai_response(
+            user_text, history, CONFIG, KNOWLEDGE, **retry_kwargs,
+        )
+        intent, visible_response = extract_booking_intent(ai_response)
     if keep_summary_for_question and not intent:
         response = answer_with_summary(ai_response, pending.summary)
         HISTORY.add(phone, "assistant", response)

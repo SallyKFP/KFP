@@ -825,3 +825,30 @@ def test_answer_survives_when_there_is_no_summary_to_show():
     out = pending_booking.answer_without_confirm_prompt(reply)
     assert out == "Yes, the clinic is air conditioned."
     assert pending_booking.answer_without_confirm_prompt("To book this appointment, reply CONFIRM only.") == ""
+
+
+def test_confirm_instruction_is_removed_whole():
+    reply = ("Not yet. To book this appointment, reply CONFIRM only, without punctuation "
+             "or other words. Other replies will not book it. Any other reply will not book it.")
+    assert pending_booking.answer_without_confirm_prompt(reply) == "Not yet."
+
+
+@pytest.mark.asyncio
+async def test_lost_summary_is_rebuilt_instead_of_telling_the_patient_to_confirm(chat):
+    def reply(kw, ref):
+        if "No booking summary is waiting" in json.dumps(kw["system"]) + json.dumps(kw["messages"]):
+            return {"intent": "booking_draft", "service": "Initial evaluation", "date": "2030-01-07",
+                    "time": "10:00", "location": "Clinic", "child_name": ref("Patient"),
+                    "child_dob": ref("DOB"), "parent_name": ref("Parent"),
+                    "referral_name": "None", "patient_resides_in_singapore": "yes"}
+        return ("Not yet. To book this appointment, reply CONFIRM only, without punctuation "
+                "or other words. Other replies will not book it.")
+
+    chat.second = reply
+    await chat.main._process_message(PHONE, FIRST.format(child="Lim Kai En", parent="Ong Mei Lin"))
+    chat.main.PENDING_BOOKINGS.invalidate(f"whatsapp:{PHONE}")
+    await chat.main._process_message(PHONE, "I want to book it")
+    last = chat.send.await_args.args[1]
+    assert last.startswith("Please check these booking details:")
+    assert "- Patient: Lim Kai En" in last
+    assert pending(chat).awaiting_confirmation
