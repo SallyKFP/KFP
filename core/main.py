@@ -73,6 +73,8 @@ from core.pending_booking import (
     existing_proposal,
     extract_general_observations,
     has_booking_cancellation,
+    fill_follow_up_from_record,
+    is_follow_up_service,
     inherit_modification_consultant,
     preserve_observations,
     preserves_pending_booking,
@@ -144,14 +146,31 @@ _BOOKING_DETAILS_REQUIRED = (
 )
 
 
-def _booking_details_provided(history: list[dict], sanitized_user_message) -> bool:
+_FOLLOW_UP_DETAILS_REQUIRED = (
+    "Before I check appointment times, please provide:\n"
+    "- The patient's full name\n"
+    "- Your full name as the parent or guardian"
+)
+
+
+def _details_required_message(service: object) -> str:
+    return _FOLLOW_UP_DETAILS_REQUIRED if is_follow_up_service(service) else _BOOKING_DETAILS_REQUIRED
+
+
+def _booking_details_provided(
+    history: list[dict], sanitized_user_message, *, follow_up: bool = False,
+) -> bool:
     """True once this conversation holds two names (patient, parent) and a date of birth.
+
+    A follow-up needs only the two names.
 
     Works on privacy references only, so no patient data is read here.
     """
     text = "\n".join(str(message.get("content", "")) for message in history)
     text += "\n" + str(sanitized_user_message or "")
-    return len(set(_PERSON_REFERENCE.findall(text))) >= 2 and bool(_DOB_REFERENCE.search(text))
+    return len(set(_PERSON_REFERENCE.findall(text))) >= 2 and (
+        follow_up or bool(_DOB_REFERENCE.search(text))
+    )
 
 
 
@@ -2213,6 +2232,7 @@ async def _process_message(phone: str, user_text: str, *, message_id: str | None
             await WA.send_text(phone, merge.question)
             return
         details = merge.details
+        fill_follow_up_from_record(details, past_events)
         proposal = existing_proposal(details, pending) if pending else extract_general_observations(history, user_text)
         preserve_observations(details, pending)
         modification = pending.modification if pending else _get_pending_modification(phone)
@@ -2299,13 +2319,21 @@ async def _process_message(phone: str, user_text: str, *, message_id: str | None
     if (
         intent
         and intent.get("intent") in {"availability_check", "availability_range_check"}
-        and not returning_patient_context
         and not _get_pending_modification(phone)
-        and not _booking_details_provided(history, sanitized_user_message)
+        and (
+            (
+                not returning_patient_context
+                and not _booking_details_provided(
+                    history, sanitized_user_message,
+                    follow_up=is_follow_up_service(intent.get("service")),
+                )
+            )
+        )
     ):
         # No calendar check until the basic booking details have been given.
-        HISTORY.add(phone, "assistant", _BOOKING_DETAILS_REQUIRED)
-        await WA.send_text(phone, _BOOKING_DETAILS_REQUIRED)
+        required = _details_required_message(intent.get("service"))
+        HISTORY.add(phone, "assistant", required)
+        await WA.send_text(phone, required)
         return
 
     if intent and intent.get("intent") == "availability_check":
@@ -2643,7 +2671,8 @@ async def _handle_booking_intent(
         HISTORY.add(phone, "assistant", error_msg)
         await WA.send_text(phone, error_msg)
         return
-    if not intent.get("child_dob") and not intent.get("patient_age_group"):
+    follow_up = is_follow_up_service(intent.get("service"))
+    if not intent.get("child_dob") and not intent.get("patient_age_group") and not follow_up:
         error_msg = (
             "Please provide the patient's date of birth, or confirm the age range "
             "from the previous appointment."
@@ -2673,6 +2702,8 @@ async def _handle_booking_intent(
             HISTORY.add(phone, "assistant", str(exc))
             await WA.send_text(phone, str(exc))
             return
+    elif follow_up and not intent.get("patient_age_group"):
+        age_group = ""
     else:
         try:
             age_group = validate_patient_age_group(intent.get("patient_age_group"))
