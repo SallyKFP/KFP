@@ -138,45 +138,6 @@ def _consultant_assignment_key(phone: str, intent: dict) -> tuple[str, str, str,
     values = tuple(str(intent.get(k, "")).strip() for k in ("service", "date", "time", "location"))
     return (phone, *values) if all(values) else None
 
-_PERSON_REFERENCE = re.compile(r"<PII_PERSON_[0-9a-f]{32}>")
-_DOB_REFERENCE = re.compile(r"<PII_DOB_[0-9a-f]{32}>")
-_BOOKING_DETAILS_REQUIRED = (
-    "Before I check appointment times, please provide:\n"
-    "- The service you would like to book\n"
-    "- The patient's full name and date of birth\n"
-    "- Your full name as the parent or guardian\n"
-    "- Whether the patient resides in Singapore\n"
-    "- The referring person's name, or confirm that there is no referral"
-)
-
-
-_FOLLOW_UP_DETAILS_REQUIRED = (
-    "Before I check appointment times, please provide:\n"
-    "- The patient's full name\n"
-    "- Your full name as the parent or guardian"
-)
-
-
-def _details_required_message(service: object) -> str:
-    return _FOLLOW_UP_DETAILS_REQUIRED if is_follow_up_service(service) else _BOOKING_DETAILS_REQUIRED
-
-
-def _booking_details_provided(
-    history: list[dict], sanitized_user_message, *, follow_up: bool = False,
-) -> bool:
-    """True once this conversation holds two names (patient, parent) and a date of birth.
-
-    A follow-up needs only the two names.
-
-    Works on privacy references only, so no patient data is read here.
-    """
-    text = "\n".join(str(message.get("content", "")) for message in history)
-    text += "\n" + str(sanitized_user_message or "")
-    return len(set(_PERSON_REFERENCE.findall(text))) >= 2 and (
-        follow_up or bool(_DOB_REFERENCE.search(text))
-    )
-
-
 
 CONFIG = load_config()
 KNOWLEDGE = load_knowledge()
@@ -2369,26 +2330,6 @@ async def _process_message(phone: str, user_text: str, *, message_id: str | None
             raise
         if assignment_key is not None and PENDING_BOOKINGS.get(key) is not None:
             _pending_consultant_assignments.pop(assignment_key, None)
-        return
-
-    if (
-        intent
-        and intent.get("intent") in {"availability_check", "availability_range_check"}
-        and not _get_pending_modification(phone)
-        and (
-            (
-                not returning_patient_context
-                and not _booking_details_provided(
-                    history, sanitized_user_message,
-                    follow_up=is_follow_up_service(intent.get("service")),
-                )
-            )
-        )
-    ):
-        # No calendar check until the basic booking details have been given.
-        required = _details_required_message(intent.get("service"))
-        HISTORY.add(phone, "assistant", required)
-        await WA.send_text(phone, required)
         return
 
     if intent and intent.get("intent") == "availability_check":
