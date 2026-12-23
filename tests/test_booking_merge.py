@@ -691,16 +691,6 @@ def test_initial_evaluation_still_needs_referral_and_residence():
         pending_booking.validate_details({**FOLLOW_UP, "parent_name": ""})
 
 
-def test_details_message_for_follow_up_asks_only_name_dob_and_parent():
-    from core import main
-
-    follow_up = main._details_required_message("Follow-up intervention")
-    assert "patient's full name" in follow_up and "parent" in follow_up
-    assert "date of birth" not in follow_up and "referr" not in follow_up and "Singapore" not in follow_up and "service" not in follow_up
-    assert "referring" in main._details_required_message("Initial evaluation")
-    assert "referring" in main._details_required_message(None)
-
-
 def test_prompt_limits_the_follow_up_questions():
     from core import main
     from core.ai import build_system_prompt
@@ -900,3 +890,12 @@ async def test_returning_follow_up_needs_only_the_date_when_the_record_has_the_p
     reply = chat.send.await_args.args[1]
     assert reply.startswith("Please check these booking details:")
     assert "- Parent: Ong Mei Lin" in reply
+
+
+def test_prompt_needs_no_patient_details_to_show_free_times():
+    import inspect
+    import core.ai as ai
+    source = inspect.getsource(ai)
+    assert "do NOT ask for any patient details: looking at free times needs no name" in source
+    assert "never assume a service from earlier bookings on this number" in source
+    assert "first collect every required booking detail listed above that is still missing (patient's full name" not in source

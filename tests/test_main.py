@@ -1686,7 +1686,6 @@ async def test_returning_booking_suggests_unambiguous_patient_name(
 
 @pytest.mark.asyncio
 async def test_whatsapp_availability_range_intent_returns_calendar_results(mocker):
-    mocker.patch("core.main._booking_details_provided", return_value=True)
     from core.main import _process_message
 
     history = mocker.MagicMock()
@@ -1728,7 +1727,6 @@ async def test_whatsapp_availability_range_intent_returns_calendar_results(mocke
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["available", "no_openings", "calendar_error"])
 async def test_whatsapp_suggested_times_come_from_calendar(mocker, outcome):
-    mocker.patch("core.main._booking_details_provided", return_value=True)
     from datetime import date, time
     from types import SimpleNamespace
     from core.main import _process_message
@@ -1804,7 +1802,6 @@ async def test_whatsapp_suggested_times_come_from_calendar(mocker, outcome):
 
 @pytest.mark.asyncio
 async def test_whatsapp_availability_preserves_morning_after_service_question(mocker):
-    mocker.patch("core.main._booking_details_provided", return_value=True)
     from core.main import _process_message
 
     history = mocker.MagicMock()
@@ -1836,7 +1833,6 @@ async def test_whatsapp_availability_preserves_morning_after_service_question(mo
 
 @pytest.mark.asyncio
 async def test_whatsapp_combined_availability_search_filters_real_calendar_results(mocker):
-    mocker.patch("core.main._booking_details_provided", return_value=True)
     from datetime import date, time, timedelta
     from core.main import _process_message
     from modules.booking.calendar import Slot
@@ -1887,7 +1883,6 @@ async def test_whatsapp_combined_availability_search_filters_real_calendar_resul
 
 @pytest.mark.asyncio
 async def test_whatsapp_range_availability_uses_requested_time_not_rejected_time(mocker):
-    mocker.patch("core.main._booking_details_provided", return_value=True)
     from core.main import _process_message
 
     history = mocker.MagicMock()
@@ -3350,9 +3345,8 @@ def test_failed_processing_lets_the_provider_retry_through(mocker, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("intent_name", ["availability_range_check", "availability_check"])
-async def test_whatsapp_no_calendar_check_before_booking_details(mocker, intent_name):
-    from core.main import _BOOKING_DETAILS_REQUIRED, _process_message
+async def test_whatsapp_range_check_runs_without_any_patient_details(mocker):
+    from core.main import _process_message
 
     history = mocker.MagicMock()
     history.get.return_value = []
@@ -3365,29 +3359,15 @@ async def test_whatsapp_no_calendar_check_before_booking_details(mocker, intent_
     )
     mocker.patch(
         "core.main.get_ai_response",
-        return_value='I am checking. {"intent": "%s", "service": "Initial evaluation"}' % intent_name,
+        return_value='Checking. {"intent": "availability_range_check", "service": "Initial evaluation"}',
     )
-    range_check = mocker.patch("core.main.check_availability_range")
-    slot_check = mocker.patch("core.main.check_slot_availability")
+    range_check = mocker.patch("core.main.check_availability_range", return_value="Free: 14:00")
     send = mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
 
     await _process_message("6591234567", "When is Sarah next free?")
 
-    range_check.assert_not_called()
-    slot_check.assert_not_called()
-    send.assert_awaited_once_with("6591234567", _BOOKING_DETAILS_REQUIRED)
-
-
-def test_booking_details_provided_needs_two_names_and_a_date_of_birth():
-    from core.main import _booking_details_provided
-
-    person_a = "<PII_PERSON_" + "a" * 32 + ">"
-    person_b = "<PII_PERSON_" + "b" * 32 + ">"
-    dob = "<PII_DOB_" + "c" * 32 + ">"
-    assert not _booking_details_provided([], "When is Sarah next free?")
-    assert not _booking_details_provided([{"role": "user", "content": f"{person_a} {dob}"}], "")
-    assert not _booking_details_provided([{"role": "user", "content": f"{person_a} {person_b}"}], "")
-    assert _booking_details_provided([{"role": "user", "content": f"{person_a} {dob}"}], f"I am {person_b}")
+    range_check.assert_called_once()
+    send.assert_awaited_once_with("6591234567", "Free: 14:00")
 
 
 def _whatsapp_text_body_sent(seconds_ago: int):
