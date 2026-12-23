@@ -723,7 +723,7 @@ def _returning_patient_booking_context(events: list[dict]) -> str:
     lines = [
         "Internal returning-patient suggestions from recent appointments matching this WhatsApp number.",
         "The number may be shared by family members. Ask which patient the booking is for if there are multiple candidates.",
-        "Use these details only as suggestions for the selected patient. Show reused details in the booking summary and require the patient's explicit confirmation. Do not copy the previous date or time.",
+        "Use these details for the selected patient and show reused details in the booking summary. Do not copy the previous date or time.",
     ]
     for index, event in enumerate(latest_by_patient.values(), 1):
         service = str(event.get("service", "")).strip()
