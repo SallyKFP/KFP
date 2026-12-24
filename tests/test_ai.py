@@ -193,6 +193,9 @@ def test_appointment_suggestions_require_a_calendar_search_or_clarification(
         ("Any other time on Monday?", True),
         ("Do you have any suggestions?", True),
         ("Can you recommend a consultant?", False),
+        ("Please give us three dates and times and we will accomodate", True),
+        ("Please give us 3 dates we will accommodate", True),
+        ("Can you give me your address?", False),
     ],
 )
 def test_suggestion_request_recognition_keeps_consultant_questions_separate(message, expected):

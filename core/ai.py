@@ -1577,6 +1577,8 @@ def _is_appointment_suggestion_request(user_message: str, history: list[dict]) -
     if not re.search(
         r"\b(?:suggest(?:ions?|ed|ing)?|recommend(?:ations?|ed|ing)?|"
         r"propose|pick|choose)\b"
+        r"|\b(?:give|offer|send|provide|show)\s+(?:us|me)\s+(?:(?:\w+|\d+)\s+){0,3}"
+        r"(?:dates?|times?|slots?|options?)\b"
         r"|\b(?:what|which|any|other)\s+(?:available\s+)?(?:times?|slots?|options?)\b",
         user_message, re.IGNORECASE,
     ):
