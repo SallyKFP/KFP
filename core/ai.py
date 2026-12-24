@@ -521,10 +521,9 @@ def _remove_repeated_booking_checklist(answer: str) -> str:
     if (
         checklist_start
         and _contains_booking_summary(answer[: checklist_start.start()])
-        and re.search(
-            r"Our administrative team can assist you with your appointment request\.?\s*$",
+        and not re.search(
+            r"(?m)^(?!\s*(?:[-*]\s|$|To schedule an appointment, please provide:\s*$)).+$",
             answer[checklist_start.start() :],
-            re.IGNORECASE,
         )
     ):
         return answer[: checklist_start.start()].rstrip()

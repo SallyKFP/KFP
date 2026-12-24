@@ -250,8 +250,6 @@ ANSWER: To schedule an appointment, please provide:
 - Your full name as the parent or guardian
 - Whether the patient resides in Singapore
 - The referring person's name, or confirm that there is no referral
-
-Our administrative team can assist you with your appointment request.
 HUMAN REVIEW REQUIRED: NO
 
 FAQ ID: child_development_appointment
@@ -269,8 +267,6 @@ To schedule an appointment, please provide:
 - Your full name as the parent or guardian
 - Whether the patient resides in Singapore
 - The referring person's name, or confirm that there is no referral
-
-Our administrative team can assist you with your appointment request.
 HUMAN REVIEW REQUIRED: NO
 
 FAQ ID: consultant_referral_and_fees

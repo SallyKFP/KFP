@@ -1186,8 +1186,7 @@ def test_booking_summary_removes_repeated_checklist_after_consultant_question():
         "- The patient's full name and date of birth\n"
         "- Your full name as the parent or guardian\n"
         "- Whether the patient resides in Singapore\n"
-        "- The referring person's name, or confirm that there is no referral\n\n"
-        "Our administrative team can assist you with your appointment request."
+        "- The referring person's name, or confirm that there is no referral"
     )
     result = _ensure_requested_next_steps(
         answer,
@@ -1936,3 +1935,12 @@ def test_reply_cut_off_twice_is_never_sent(monkeypatch):
     answer = get_ai_response("hello", [], config, knowledge)
 
     assert "same physiotherapist for all appointments," not in answer
+
+
+def test_booking_checklist_does_not_trigger_staff_handover():
+    from core.ai import extract_booking_intent, load_knowledge, _get_faq_answer
+
+    answer = _get_faq_answer(load_knowledge(), "make_appointment")
+    assert "administrative team" not in answer.lower()
+    intent, _ = extract_booking_intent(answer)
+    assert intent is None
