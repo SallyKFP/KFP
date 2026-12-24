@@ -38,6 +38,13 @@ _ADMIN_HANDOVER_PROMISE = re.compile(
     re.IGNORECASE,
 )
 
+# Boilerplate the model adds while collecting booking details; not a handover.
+_ROUTINE_BOOKING_ASSIST = re.compile(
+    r"[^.!?\n]*\b(?:administrative|admin) team\b[^.!?\n]{0,40}\b(?:can|could)\s+assist\b"
+    r"[^.!?\n]{0,40}\b(?:appointment request|booking)\b[^.!?\n]*[.!?]?",
+    re.IGNORECASE,
+)
+
 
 class StaffHandoverRequired(ValueError):
     """A valid request needs staff rather than an automated booking attempt."""
@@ -45,7 +52,8 @@ class StaffHandoverRequired(ValueError):
 
 def has_admin_handover_promise(text: str) -> bool:
     """Return whether a reply promises that staff will act on the request."""
-    return bool(_ADMIN_HANDOVER_PROMISE.search(text or ""))
+    text = _ROUTINE_BOOKING_ASSIST.sub("", text or "")
+    return bool(_ADMIN_HANDOVER_PROMISE.search(text))
 
 
 _CONSULTATION_REQUEST = re.compile(

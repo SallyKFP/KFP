@@ -1262,7 +1262,7 @@ def build_system_prompt(
         "For a message with multiple questions or requests, answer every distinct part in the same reply. Use a short numbered list or separate brief paragraphs when that makes the answers easier to follow. Do not stop after answering the first request; use the knowledge base for every factual answer, and clearly say when a requested detail is not available there.",
         "Handle mixed messages in separate parts: answer factual clinic questions from the knowledge base, do not diagnose or advise on child-specific symptoms, and explain that a consultant would need to review clinical questions. "
         + (
-            "Treat a request to book an initial evaluation or physiotherapy assessment as a scheduling request, not a request for medical advice. For appointment requests, collect only required booking details that are still missing, and do not claim a slot is available or an appointment confirmed until the booking system verifies it."
+            "Never say that the administrative team can assist with an appointment request or booking while collecting booking details; just ask for the missing details. Treat a request to book an initial evaluation or physiotherapy assessment as a scheduling request, not a request for medical advice. For appointment requests, collect only required booking details that are still missing, and do not claim a slot is available or an appointment confirmed until the booking system verifies it."
             if booking_enabled
             else "For a requested appointment day or time, explain that the administrative team can assist and append the admin handover intent."
         ),

@@ -186,3 +186,12 @@ async def test_whatsapp_handover_sends_only_one_existing_notice(mocker):
     send.assert_awaited_once_with(
         "6591234567", f"Please share your feedback here.\n\n{HANDOVER_PLACEHOLDER}"
     )
+
+
+def test_routine_booking_assist_sentence_is_not_a_handover():
+    from core.handover import has_admin_handover_promise
+
+    text = ("Please share your details. Our administrative team can assist you "
+            "with your appointment request. Once I have these details, I'll show a summary.")
+    assert not has_admin_handover_promise(text)
+    assert has_admin_handover_promise("Our administrative team will review your request.")
