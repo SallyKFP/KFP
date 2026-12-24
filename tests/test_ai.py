@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 from core.ai import (
     MODEL,
+    COMPLEX_MODEL,
     _fee_question_answer,
     _immediate_appointment_answer,
     _slot_availability_answer,
@@ -22,26 +23,30 @@ def test_configured_model_is_claude_haiku_5_5():
     assert MODEL == "claude-haiku-5-5"
 
 
+def test_configured_complex_model_is_claude_sonnet_5_6():
+    assert COMPLEX_MODEL == "claude-sonnet-5-6"
+
+
 @pytest.mark.parametrize(
     "message,history,expected_model",
     [
         ("Hello", [], "claude-haiku-5-5"),
         ("Yes", [{"role": "staff", "content": "Please confirm."}], "claude-haiku-5-5"),
         ("Can I change my appointment?", [], "claude-haiku-5-5"),
-        ("What is your address? How do I get there?", [], "claude-sonnet-5-5"),
-        ("Can I change the day and also ask about fees?", [], "claude-sonnet-5-5"),
-        ("I would like to book two appointments.", [], "claude-sonnet-5-5"),
-        ("I want appointments for my son and daughter.", [], "claude-sonnet-5-5"),
-        ("I spoke with your colleague last week.", [], "claude-sonnet-5-5"),
+        ("What is your address? How do I get there?", [], "claude-sonnet-5-6"),
+        ("Can I change the day and also ask about fees?", [], "claude-sonnet-5-6"),
+        ("I would like to book two appointments.", [], "claude-sonnet-5-6"),
+        ("I want appointments for my son and daughter.", [], "claude-sonnet-5-6"),
+        ("I spoke with your colleague last week.", [], "claude-sonnet-5-6"),
         (
             "What did we discuss earlier?",
             [{"role": "staff", "content": "We can discuss the appointment."}],
-            "claude-sonnet-5-5",
+            "claude-sonnet-5-6",
         ),
         (
             "Actually, change it.",
             [{"role": "assistant", "content": "Tuesday is available."}],
-            "claude-sonnet-5-5",
+            "claude-sonnet-5-6",
         ),
         ("Actually, change it.", [], "claude-haiku-5-5"),
     ],
@@ -84,7 +89,7 @@ def test_complex_response_retry_uses_the_same_model(monkeypatch):
         "",
     )
 
-    assert [call["model"] for call in calls] == ["claude-sonnet-5-5"] * 2
+    assert [call["model"] for call in calls] == ["claude-sonnet-5-6"] * 2
     assert calls[0]["max_tokens"] < calls[1]["max_tokens"]
 
 
@@ -214,7 +219,7 @@ def test_compound_request_does_not_stop_at_a_single_faq_answer(monkeypatch):
     )
 
     assert len(calls) == 1
-    assert calls[0]["model"] == "claude-sonnet-5-5"
+    assert calls[0]["model"] == "claude-sonnet-5-6"
 
 
 def test_extract_booking_intent_present():

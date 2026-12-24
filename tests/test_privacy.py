@@ -174,7 +174,7 @@ def test_sanitization_failure_never_calls_anthropic(monkeypatch, failure):
     "extra,expected_model",
     [
         ("", "claude-haiku-5-5"),
-        (" And also answer my question.", "claude-sonnet-5-5"),
+        (" And also answer my question.", "claude-sonnet-5-6"),
     ],
 )
 def test_actual_anthropic_arguments_and_restored_booking(monkeypatch, extra, expected_model):

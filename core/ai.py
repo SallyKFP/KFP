@@ -15,7 +15,7 @@ from core.handover import has_admin_handover_promise
 logger = logging.getLogger(__name__)
 
 MODEL = "claude-haiku-5-5"
-COMPLEX_MODEL = "claude-sonnet-5-5"
+COMPLEX_MODEL = "claude-sonnet-5-6"
 MAX_TOKENS = 4096
 RETRY_MAX_TOKENS = 16384
 
