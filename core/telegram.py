@@ -30,6 +30,7 @@ from core.handover import (
     pause_dashboard_for_handover,
     StaffHandoverRequired,
 )
+from core import cancel_batch
 from core.confirmation import (
     BOOKING_CONFIRMATION_INSTRUCTION,
     BOOKING_NOT_CONFIRMED,
@@ -42,25 +43,35 @@ from core.confirmation import (
 )
 from core.dashboard_store import DashboardStore, normalize_phone
 from core.history import get_history
-from core.privacy import PRIVACY_UNAVAILABLE, PrivacyError, remember_calendar_events, warm_privacy
+from core.booking_log import not_given, rejected
+from core.privacy import PRIVACY_UNAVAILABLE, PrivacyError, references_in, remember_calendar_events, warm_privacy
 from core.patient_dates import validate_patient_dob
 from core.pending_booking import (
+    BOOKING_UPDATE_CONTEXT,
+    NO_SUMMARY_CONTEXT,
+    mentions_confirm_prompt,
     patient_facing_error,
     PENDING_BOOKINGS,
+    merge_booking_draft,
+    messages_since_summary,
+    rejected_field,
     existing_proposal,
     extract_general_observations,
     has_booking_cancellation,
     inherit_modification_consultant,
-    is_follow_up_service,
     preserve_observations,
     preserves_pending_booking,
+    answer_with_summary,
+    answer_without_confirm_prompt,
+    consultant_question_reply,
+    is_booking_side_question,
+    is_consultant_question,
 )
 from core.rescheduling import is_within_rescheduling_window
 from modules.booking.calendar import (
     CalendarClient,
     Slot,
     patient_age_group,
-    validate_patient_age_group,
     validate_booking_slot,
 )
 from modules.booking.availability import (
@@ -68,8 +79,10 @@ from modules.booking.availability import (
 )
 from modules.booking.consultants import (
     allocate_consultant,
+    apply_default_consultant,
     configured_consultants,
     consultant_slot_is_reserved,
+    free_consultant_names,
     resolve_consultant,
 )
 from reminders.scheduler import (
@@ -507,7 +520,6 @@ def _create_telegram_booking(
             patient_resides_in_singapore,
         ) = fields
         location_name = locations[0]["name"]
-        confirmed_age_group = ""
     elif len(fields) == 10:
         (
             service_name,
@@ -521,31 +533,12 @@ def _create_telegram_booking(
             patient_resides_in_singapore,
             location_name,
         ) = fields
-        confirmed_age_group = ""
-    elif len(fields) == 11:
-        (
-            service_name,
-            requested_date,
-            requested_time,
-            child_name,
-            child_dob,
-            parent_name,
-            booking_phone,
-            _referral_name,
-            patient_resides_in_singapore,
-            location_name,
-            confirmed_age_group,
-        ) = fields
     else:
         raise ValueError(BOOKING_USAGE)
 
-    service = _match_configured_item(booking.get("services", []), service_name, "service")
-    location = _match_configured_item(locations, location_name, "location")
-    follow_up = is_follow_up_service(service["name"])
-
     if not child_name.strip() or not parent_name.strip():
         raise ValueError("Please provide both the patient's full name and the parent's full name.")
-    if not follow_up and not _referral_name.strip():
+    if not _referral_name.strip():
         raise ValueError("Provide the referring person's name, or enter None if there is no referral.")
     residency_answer = patient_resides_in_singapore.strip().casefold()
     if residency_answer not in {"yes", "no"}:
@@ -568,15 +561,9 @@ def _create_telegram_booking(
     booking_phone = (
         f"+{normalized_booking_phone}" if normalized_booking_phone is not None else ""
     )
-    dob = None
-    age_group = ""
-    if not follow_up:
-        if child_dob.strip():
-            dob = validate_patient_dob(
-                child_dob.strip(), config.get("client", {}).get("timezone", "UTC")
-            )
-        else:
-            age_group = validate_patient_age_group(confirmed_age_group)
+    dob = validate_patient_dob(child_dob.strip(), config.get("client", {}).get("timezone", "UTC"))
+    service = _match_configured_item(booking.get("services", []), service_name, "service")
+    location = _match_configured_item(locations, location_name, "location")
     try:
         booking_date = date.fromisoformat(requested_date.strip())
         start_time = datetime.strptime(requested_time.strip(), "%H:%M").time()
@@ -586,8 +573,7 @@ def _create_telegram_booking(
     if booking_date.weekday() == 5:
         raise StaffHandoverRequired(BOOKING_HANDOVER_REPLY)
 
-    if dob is not None:
-        age_group = patient_age_group(dob, booking_date)
+    age_group = patient_age_group(dob, booking_date)
     timezone = pytz.timezone(config.get("client", {}).get("timezone", "UTC"))
     try:
         validate_booking_slot(
@@ -707,7 +693,7 @@ def _create_telegram_booking(
         f"Appointment confirmed: {service['name']} for {child_name.strip()} "
         f"(parent: {parent_name.strip()}) on {booking_date.isoformat()} "
         f"at {start_time.strftime('%H:%M')}{consultant_text} at {location['address']}. "
-        f"{modification_note}\n\n"
+        f"Fee: SGD {service.get('price', 0):,}.{modification_note}\n\n"
         f"{booking_confirmation_guidance(config, load_knowledge())}"
     )
 
@@ -899,6 +885,8 @@ async def _handle_telegram_cancellation_request(
     else:
         if rebook_from_scratch:
             events = [{**event, "rebook_from_scratch": True} for event in events]
+        if len(events) > 1:
+            events = [{**event, "cancel_list": True} for event in events]
         _pending_cancellations[chat_id] = events
         if len(events) == 1:
             event = events[0]
@@ -918,10 +906,13 @@ async def _handle_telegram_cancellation_request(
                     f" with {event['consultant']}" if event.get("consultant") else ""
                 )
                 lines.append(
-                    f"{index}. *{event['summary']}* â€” {event['date']} at "
+                    f"{index}. *{event['summary']}* - {event['date']} at "
                     f"{event['time']}{consultant_text}"
                 )
-            lines.append("\nWhich one would you like to cancel?")
+            lines.append(
+                "\nWhich one would you like to cancel? Reply with a number, several "
+                "numbers such as 1 and 2, or \"all\"."
+            )
             response = "\n".join(lines)
     await _reply_to_message(client, token, chat_id, response)
     return response
@@ -942,11 +933,17 @@ async def _handle_telegram_cancellation_confirmed(
         )
     else:
         try:
-            event_index = int(intent.get("event_index", 1))
+            event_index = int(intent.get("event_index", 1 if len(events) == 1 else 0))
         except (TypeError, ValueError):
-            event_index = 1
-        if event_index < 1 or event_index > len(events):
-            response = f"Please choose an appointment number from 1 to {len(events)}."
+            event_index = 0
+        if events[0].get("cancel_batch"):
+            # Several appointments are waiting for one YES: never cancel just one of them.
+            response = cancel_batch.confirm_message(events, config.get("client", {}).get("timezone", "UTC"))
+        elif event_index < 1 or event_index > len(events):
+            response = (
+                f"Which appointment would you like to cancel? Reply with a number from 1 to "
+                f"{len(events)}, several numbers such as 1 and 2, or \"all\"."
+            )
         else:
             event = events[event_index - 1]
             try:
@@ -966,6 +963,29 @@ async def _handle_telegram_cancellation_confirmed(
                     "all booking details again; I will show the complete details for "
                     "you to confirm."
                 )
+    await _reply_to_message(client, token, chat_id, response)
+    return response
+
+
+async def _handle_telegram_cancel_batch_confirmed(
+    client: httpx.AsyncClient,
+    token: str,
+    chat_id: int,
+    config: dict,
+) -> str:
+    """The patient said YES to cancelling the saved batch: cancel each, report each."""
+    events = _pending_cancellations.get(chat_id, [])
+    cancelled, failed = [], []
+    for event in events:
+        try:
+            calendar = _calendar_client_for_event(config, event)
+            await asyncio.to_thread(calendar.delete_event, event["id"])
+            cancelled.append(event)
+        except Exception:
+            logger.error('Telegram appointment cancellation failed')
+            failed.append(event)
+    _pending_cancellations.pop(chat_id, None)
+    response = cancel_batch.results_message(cancelled, failed)
     await _reply_to_message(client, token, chat_id, response)
     return response
 
@@ -1015,7 +1035,7 @@ async def _handle_telegram_modification_request(
                 f" with {event['consultant']}" if event.get("consultant") else ""
             )
             lines.append(
-                f"{index}. *{event['summary']}* â€” {event['date']} at "
+                f"{index}. *{event['summary']}* - {event['date']} at "
                 f"{event['time']}{consultant_text}"
             )
         response = "\n".join(lines)
@@ -1303,6 +1323,11 @@ async def _handle_update(
         try:
             if modification:
                 inherit_modification_consultant(details, modification, _configured_consultants(config))
+            else:
+                await asyncio.to_thread(
+                    apply_default_consultant, config.get("booking", {}), details,
+                    lambda name: _calendar_client(config, name),
+                )
             pending = PENDING_BOOKINGS.put(
                 key, details, modification, proposed_observations=existing_proposal(details, previous),
                 timezone=config.get("client", {}).get("timezone", "UTC"),
@@ -1376,6 +1401,7 @@ async def _handle_update(
         await _reply_to_message(client, token, chat_id, PRIVACY_UNAVAILABLE)
         return
     pending = PENDING_BOOKINGS.get(key)
+    rebuild_summary = False
     booking_prompt = pending is not None and pending.awaiting_confirmation
     booking_question = awaiting_booking_information(conversation)
     if is_exact_reply(user_text, "APPROVE NOTE"):
@@ -1403,31 +1429,28 @@ async def _handle_update(
             await _reply_to_message(client, token, chat_id, response)
             return
         pending = PENDING_BOOKINGS.take(key)
-        if pending is None:
-            response = "There is no active booking summary to confirm. Please ask me to prepare a new booking summary."
+        if pending is not None:
+            details = pending.details
+            fields = [
+                details["service"], details["date"], details["time"], details["child_name"],
+                details["child_dob"], details["parent_name"], details.get("booking_phone", ""),
+                details["referral_name"],
+                details["patient_resides_in_singapore"], details["location"],
+            ]
+            booking_args = (
+                client, token, chat_id, config, fields, details.get("consultant"),
+                pending.modification,
+            )
+            if details.get("observations"):
+                response = await _handle_book_command(*booking_args, observations=details["observations"])
+            else:
+                response = await _handle_book_command(*booking_args)
+            if pending.modification and response.startswith("Appointment confirmed:"):
+                _pending_modifications.pop(chat_id, None)
             history.add(str(user_id), "assistant", response)
-            await _reply_to_message(client, token, chat_id, response)
             return
-        details = pending.details
-        fields = [
-            details["service"], details["date"], details["time"], details["child_name"],
-            details.get("child_dob", ""), details["parent_name"], details.get("booking_phone", ""),
-            details.get("referral_name", ""),
-            details["patient_resides_in_singapore"], details["location"],
-            details.get("patient_age_group", ""),
-        ]
-        booking_args = (
-            client, token, chat_id, config, fields, details.get("consultant"),
-            pending.modification,
-        )
-        if details.get("observations"):
-            response = await _handle_book_command(*booking_args, observations=details["observations"])
-        else:
-            response = await _handle_book_command(*booking_args)
-        if pending.modification and response.startswith("Appointment confirmed:"):
-            _pending_modifications.pop(chat_id, None)
-        history.add(str(user_id), "assistant", response)
-        return
+        # Nothing saved to confirm: ask the AI to rebuild the summary from the conversation.
+        rebuild_summary = True
     if pending and has_booking_cancellation(user_text):
         PENDING_BOOKINGS.clear(key)
         _pending_modifications.pop(chat_id, None)
@@ -1438,6 +1461,7 @@ async def _handle_update(
         history.add(str(user_id), "assistant", response)
         await _reply_to_message(client, token, chat_id, response)
         return
+    keep_summary_for_question = False
     if booking_prompt and not is_exact_reply(user_text, "CONFIRM"):
         if is_short_acknowledgement(user_text):
             response = (
@@ -1448,8 +1472,19 @@ async def _handle_update(
             history.add(str(user_id), "assistant", response)
             await _reply_to_message(client, token, chat_id, response)
             return
+        if is_consultant_question(user_text):
+            free_names = await asyncio.to_thread(
+                free_consultant_names, config.get("booking", {}), pending.details,
+                lambda name: _calendar_client(config, name),
+            )
+            response = consultant_question_reply(pending.details, free_names, pending.summary)
+            history.add(str(user_id), "assistant", response)
+            await _reply_to_message(client, token, chat_id, response)
+            return
         if preserves_pending_booking(user_text):
             await _reply_to_message(client, token, chat_id, BOOKING_NOT_CONFIRMED)
+        elif is_booking_side_question(user_text):
+            keep_summary_for_question = True
         else:
             PENDING_BOOKINGS.invalidate(key)
             await _reply_to_message(
@@ -1458,6 +1493,37 @@ async def _handle_update(
                 "If the details change, I'll show you a new summary to confirm.",
             )
     pending_cancellations = _pending_cancellations.get(chat_id, [])
+    if (
+        not (booking_prompt or booking_question)
+        and len(pending_cancellations) > 1
+        and pending_cancellations[0].get("cancel_batch")
+    ):
+        if cancel_batch.is_cancel_yes(user_text):
+            response = await _handle_telegram_cancel_batch_confirmed(client, token, chat_id, config)
+            history.add(str(user_id), "assistant", response)
+            return
+        if cancel_batch.is_cancel_no(user_text):
+            _pending_cancellations.pop(chat_id, None)
+            response = "Understood. Your appointments remain booked. Nothing has been cancelled."
+            history.add(str(user_id), "assistant", response)
+            await _reply_to_message(client, token, chat_id, response)
+            return
+    if (
+        not (booking_prompt or booking_question)
+        and len(pending_cancellations) > 1
+        and pending_cancellations[0].get("cancel_list")
+        and not pending_cancellations[0].get("cancel_batch")
+    ):
+        picked = cancel_batch.parse_selection(user_text, len(pending_cancellations))
+        if picked and len(picked) > 1:
+            chosen = [{**pending_cancellations[i - 1], "cancel_batch": True} for i in picked]
+            _pending_cancellations[chat_id] = chosen
+            response = cancel_batch.confirm_message(
+                chosen, config.get("client", {}).get("timezone", "UTC"),
+            )
+            history.add(str(user_id), "assistant", response)
+            await _reply_to_message(client, token, chat_id, response)
+            return
     if (
         not (booking_prompt or booking_question)
         and len(pending_cancellations) == 1
@@ -1576,6 +1642,12 @@ async def _handle_update(
             telegram_live_availability=True,
             privacy_scope=f"telegram:{chat_id}",
             sanitized_user_message=sanitized_user_message,
+            **(
+                {"pending_booking_context": NO_SUMMARY_CONTEXT}
+                if rebuild_summary
+                else {"pending_booking_context": BOOKING_UPDATE_CONTEXT}
+                if pending is not None else {}
+            ),
         )
     except anthropic.APIError:
         logger.error('Claude request failed while handling a Telegram message')
@@ -1588,6 +1660,43 @@ async def _handle_update(
         return
 
     intent, answer = extract_booking_intent(raw_answer)
+    if (
+        not intent
+        and not keep_summary_for_question
+        and not (pending and pending.awaiting_confirmation)
+        and mentions_confirm_prompt(raw_answer)
+    ):
+        # The AI talked about confirming but no summary is saved: ask it for the booking again.
+        try:
+            raw_answer = await asyncio.to_thread(
+                get_ai_response,
+                user_text,
+                conversation,
+                config,
+                knowledge,
+                telegram_live_availability=True,
+                privacy_scope=f"telegram:{chat_id}",
+                sanitized_user_message=sanitized_user_message,
+                pending_booking_context=NO_SUMMARY_CONTEXT,
+            )
+        except anthropic.APIError:
+            logger.error('Claude request failed while handling a Telegram message')
+            await _reply_to_message(
+                client, token, chat_id,
+                "Sorry, I couldn't generate a reply just now. Please try again.",
+            )
+            return
+        intent, answer = extract_booking_intent(raw_answer)
+    if rebuild_summary and not intent:
+        response = "There is no active booking summary to confirm. Please ask me to prepare a new booking summary."
+        history.add(str(user_id), "assistant", response)
+        await _reply_to_message(client, token, chat_id, response)
+        return
+    if keep_summary_for_question and not intent:
+        response = answer_with_summary(raw_answer, pending.summary)
+        history.add(str(user_id), "assistant", response)
+        await _reply_to_message(client, token, chat_id, response)
+        return
     if intent and intent.get("intent") == "handover":
         if (
             handover_reason(intent) == "clinical"
@@ -1609,7 +1718,20 @@ async def _handle_update(
         )
         return
     if intent and intent.get("intent") == "booking_draft":
-        details = dict(intent)
+        recent = (
+            references_in(
+                messages_since_summary(conversation, sanitized_user_message), scope=key,
+            )
+            if pending else {}
+        )
+        merge = merge_booking_draft(pending, intent, recent=recent, user_text=user_text)
+        for field in merge.not_given:
+            not_given(field)
+        if merge.question:
+            history.add(str(user_id), "assistant", merge.question)
+            await _reply_to_message(client, token, chat_id, merge.question)
+            return
+        details = merge.details
         proposal = existing_proposal(details, pending) if pending else extract_general_observations(conversation, user_text)
         preserve_observations(details, pending)
         modification = pending.modification if pending else _pending_modifications.get(chat_id)
@@ -1651,21 +1773,25 @@ async def _handle_update(
             history.add(str(user_id), "assistant", response)
             await _reply_to_message(client, token, chat_id, response)
             return
-        PENDING_BOOKINGS.clear(key)
+        # Keep the saved booking until the new one passes validation (put replaces it).
         locations = config.get("booking", {}).get("locations", [])
         if not details.get("location") and len(locations) == 1:
             details["location"] = locations[0]["name"]
         assignment_key = _consultant_assignment_key(chat_id, details)
-        if not modification and not details.get("consultant") and assignment_key is not None:
-            details["consultant"] = _pending_consultant_assignments.get(assignment_key)
         try:
             if modification:
                 inherit_modification_consultant(details, modification, _configured_consultants(config))
+            else:
+                await asyncio.to_thread(
+                    apply_default_consultant, config.get("booking", {}), details,
+                    lambda name: _calendar_client(config, name),
+                )
             pending = PENDING_BOOKINGS.put(
                 key, details, modification, proposed_observations=proposal,
                 timezone=config.get("client", {}).get("timezone", "UTC"),
             )
         except ValueError as exc:
+            rejected(rejected_field(str(exc)))
             response = patient_facing_error(str(exc))
         else:
             response = pending.summary
@@ -1807,6 +1933,18 @@ async def _handle_update(
         await _reply_to_message(client, token, chat_id, response)
         return
 
+    if (
+        not intent
+        and config.get("modules", {}).get("booking")
+        and not pending_cancellations
+        and cancel_batch.claims_cancellation(answer)
+    ):
+        # The AI talked about cancelling without asking the app to: look up the real appointments.
+        response = await _handle_telegram_cancellation_request(
+            client, token, chat_id, config, "I'll look up your appointments.",
+        )
+        history.add(str(user_id), "assistant", response)
+        return
     if BOOKING_CONFIRMATION_WORDS.search(answer):
         answer = (
             "I can't confirm this appointment yet. Please share the requested booking "
@@ -1820,7 +1958,8 @@ async def _handle_update(
         answer = (
             f"{BOOKING_NOT_CONFIRMED}\n\n{active.summary}"
             if active and active.awaiting_confirmation
-            else "I couldn't prepare a booking summary yet. Please ask me to review the booking details again."
+            else answer_without_confirm_prompt(answer)
+            or "I couldn't prepare a booking summary yet. Please ask me to review the booking details again."
         )
     history.add(str(user_id), "assistant", answer)
     await _reply_to_message(client, token, chat_id, answer)

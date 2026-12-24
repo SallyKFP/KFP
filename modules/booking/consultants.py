@@ -59,19 +59,16 @@ def resolve_consultant(booking: dict, consultant_name: str | None) -> dict | Non
 
 
 def allocate_consultant(available_consultants: list[dict]) -> dict | None:
-    """Choose an available consultant using the configured internal allocation split."""
-    if not available_consultants:
-        return None
-    if len(available_consultants) == 1:
-        return available_consultants[0]
+    """Choose the consultant for a patient with no preference.
 
-    weights = [
-        99 if "serena" in consultant["name"].casefold()
-        else 1 if "sarah" in consultant["name"].casefold()
-        else 1
-        for consultant in available_consultants
-    ]
-    return random.choices(available_consultants, weights=weights, k=1)[0]
+    Serena first. Sarah only when Serena is not available. Any other configured
+    consultant after those, in configured order.
+    """
+    for preferred in ("serena", "sarah"):
+        for consultant in available_consultants:
+            if preferred in consultant["name"].casefold():
+                return consultant
+    return available_consultants[0] if available_consultants else None
 
 
 def consultant_slot_is_reserved(
@@ -96,3 +93,59 @@ def consultant_slot_is_reserved(
     if "serena" in name:
         return appointment_date.weekday() == 2
     return False
+
+
+def free_consultants(booking: dict, details: dict, calendar_factory) -> list[dict] | None:
+    """Consultants who could see a patient at the booking's date and time.
+
+    None means it cannot be worked out (details incomplete, calendar unreachable).
+    """
+    try:
+        service = next(
+            item for item in booking.get("services", [])
+            if item["name"].casefold() == str(details.get("service", "")).strip().casefold()
+        )
+        appointment_date = date.fromisoformat(details["date"])
+        start_time = time.fromisoformat(details["time"])
+        free = []
+        for consultant in configured_consultants(booking):
+            if consultant_slot_is_reserved(consultant["name"], appointment_date, start_time):
+                continue
+            if calendar_factory(consultant["name"]).is_slot_available(
+                appointment_date, start_time, service["duration_minutes"]
+            ):
+                free.append(consultant)
+        return free
+    except Exception:
+        return None
+
+
+def free_consultant_names(booking: dict, details: dict, calendar_factory) -> list[str]:
+    """Names from free_consultants; empty when unknown."""
+    return [item["name"] for item in free_consultants(booking, details, calendar_factory) or []]
+
+
+def apply_default_consultant(booking: dict, details: dict, calendar_factory) -> None:
+    """Fill in the consultant for a patient with no preference (changes ``details``).
+
+    The patient is marked as not having chosen (consultant_auto) so the pick is made
+    again if the date or time changes. Does nothing when no consultants are configured
+    or the slot cannot be checked yet. Raises ValueError when nobody is free.
+    """
+    details.pop("consultant_auto", None)
+    if details.get("consultant"):
+        return
+    details.pop("consultant", None)
+    try:
+        if not configured_consultants(booking):
+            return
+    except ValueError:
+        return  # misconfigured calendars: leave it to the booking step, as before
+    free = free_consultants(booking, details, calendar_factory)
+    if free is None:
+        return
+    chosen = allocate_consultant(free)
+    if chosen is None:
+        raise ValueError("That time isn't available with any consultant. Please choose another date and time.")
+    details["consultant"] = chosen["name"]
+    details["consultant_auto"] = "yes"

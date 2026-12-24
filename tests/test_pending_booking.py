@@ -69,29 +69,6 @@ def test_returning_booking_rejects_unknown_age_group():
         store.put("whatsapp:one", returning_details)
 
 
-def test_follow_up_booking_omits_dob_age_and_referral_data():
-    store = PendingBookings(clock=lambda: 0.0)
-
-    record = store.put(
-        "whatsapp:one",
-        details(
-            service="Follow-up intervention",
-            child_dob="not a date",
-            patient_age_group="Child (0-12)",
-            referral_name="Dr Example",
-            booking_phone="+6591234567",
-        ),
-    )
-
-    assert "child_dob" not in record.details
-    assert "patient_age_group" not in record.details
-    assert "referral_name" not in record.details
-    assert "Patient DOB" not in record.summary
-    assert "Patient age range" not in record.summary
-    assert "Referral" not in record.summary
-    assert "Booking contact phone: +6591234567" in record.summary
-
-
 def test_booking_contact_phone_is_normalized_and_shown_in_summary():
     store = PendingBookings(clock=lambda: 0.0)
     record = store.put(

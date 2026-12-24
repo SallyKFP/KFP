@@ -43,6 +43,7 @@ from core.handover import (
     pause_dashboard_for_handover,
 )
 from core.dashboard_store import ContextGapError, DashboardStore, normalize_phone
+from core import cancel_batch
 from core.confirmation import (
     BOOKING_CONFIRMATION_INSTRUCTION,
     BOOKING_NOT_CONFIRMED,
@@ -60,17 +61,31 @@ from core.followups import (
     patient_message_timestamp,
     send_due_followups,
 )
-from core.privacy import PRIVACY_UNAVAILABLE, PrivacyError, remember_calendar_events, warm_privacy
+from core.booking_log import not_given, rejected
+from core.privacy import PRIVACY_UNAVAILABLE, PrivacyError, references_in, remember_calendar_events, warm_privacy
 from core.patient_dates import validate_patient_dob
 from core.pending_booking import (
+    BOOKING_UPDATE_CONTEXT,
+    NO_SUMMARY_CONTEXT,
+    mentions_confirm_prompt,
     patient_facing_error,
     PENDING_BOOKINGS,
+    merge_booking_draft,
+    messages_since_summary,
+    rejected_field,
     existing_proposal,
     extract_general_observations,
     has_booking_cancellation,
+    fill_follow_up_from_record,
+    is_follow_up_service,
     inherit_modification_consultant,
     preserve_observations,
     preserves_pending_booking,
+    answer_with_summary,
+    answer_without_confirm_prompt,
+    consultant_question_reply,
+    is_booking_side_question,
+    is_consultant_question,
 )
 from core.rescheduling import is_within_rescheduling_window
 from core.whatsapp import (
@@ -91,8 +106,10 @@ from modules.booking.availability import (
 )
 from modules.booking.consultants import (
     allocate_consultant,
+    apply_default_consultant,
     configured_consultants,
     consultant_slot_is_reserved,
+    free_consultant_names,
     resolve_consultant,
 )
 from modules.payments.mercadopago import MPClient, validate_mp_signature
@@ -120,28 +137,6 @@ _pending_consultant_assignments: dict[tuple[str, str, str, str, str], str] = {}
 def _consultant_assignment_key(phone: str, intent: dict) -> tuple[str, str, str, str, str] | None:
     values = tuple(str(intent.get(k, "")).strip() for k in ("service", "date", "time", "location"))
     return (phone, *values) if all(values) else None
-
-_PERSON_REFERENCE = re.compile(r"<PII_PERSON_[0-9a-f]{32}>")
-_DOB_REFERENCE = re.compile(r"<PII_DOB_[0-9a-f]{32}>")
-_BOOKING_DETAILS_REQUIRED = (
-    "Before I check appointment times, please provide:\n"
-    "- The service you would like to book\n"
-    "- The patient's full name and date of birth\n"
-    "- Your full name as the parent or guardian\n"
-    "- Whether the patient resides in Singapore\n"
-    "- The referring person's name, or confirm that there is no referral"
-)
-
-
-def _booking_details_provided(history: list[dict], sanitized_user_message) -> bool:
-    """True once this conversation holds two names (patient, parent) and a date of birth.
-
-    Works on privacy references only, so no patient data is read here.
-    """
-    text = "\n".join(str(message.get("content", "")) for message in history)
-    text += "\n" + str(sanitized_user_message or "")
-    return len(set(_PERSON_REFERENCE.findall(text))) >= 2 and bool(_DOB_REFERENCE.search(text))
-
 
 
 CONFIG = load_config()
@@ -693,7 +688,7 @@ def _returning_patient_booking_context(events: list[dict]) -> str:
     lines = [
         "Internal returning-patient suggestions from recent appointments matching this WhatsApp number.",
         "The number may be shared by family members. Ask which patient the booking is for if there are multiple candidates.",
-        "Use these details only as suggestions for the selected patient. Show reused details in the booking summary and require the patient's explicit confirmation. Do not copy the previous date or time.",
+        "Use these details for the selected patient and show reused details in the booking summary. Do not copy the previous date or time.",
     ]
     for index, event in enumerate(latest_by_patient.values(), 1):
         service = str(event.get("service", "")).strip()
@@ -1853,6 +1848,8 @@ async def _process_message(phone: str, user_text: str, *, message_id: str | None
     pending = PENDING_BOOKINGS.get(key)
     booking_prompt = pending is not None and pending.awaiting_confirmation
     booking_question = awaiting_booking_information(history)
+    keep_summary_for_question = False
+    rebuild_summary = False
     if is_exact_reply(user_text, "APPROVE NOTE"):
         try:
             response = PENDING_BOOKINGS.approve_observations(key).summary
@@ -1878,19 +1875,14 @@ async def _process_message(phone: str, user_text: str, *, message_id: str | None
             await WA.send_text(phone, response)
             return
         pending = PENDING_BOOKINGS.take(key)
-        if pending is None:
-            response = (
-                "There is no active booking summary to confirm. "
-                "Please ask me to prepare a new booking summary."
+        if pending is not None:
+            await _handle_booking_intent(
+                phone, pending.details, "I'm checking your requested appointment.",
+                pending_modification=pending.modification, use_saved_modification=True,
             )
-            HISTORY.add(phone, "assistant", response)
-            await WA.send_text(phone, response)
             return
-        await _handle_booking_intent(
-            phone, pending.details, "I'm checking your requested appointment.",
-            pending_modification=pending.modification, use_saved_modification=True,
-        )
-        return
+        # Nothing saved to confirm: ask the AI to rebuild the summary from the conversation.
+        rebuild_summary = True
     if pending and has_booking_cancellation(user_text):
         PENDING_BOOKINGS.clear(key)
         _delete_pending_modification(phone)
@@ -1911,8 +1903,19 @@ async def _process_message(phone: str, user_text: str, *, message_id: str | None
             HISTORY.add(phone, "assistant", response)
             await WA.send_text(phone, response)
             return
+        if is_consultant_question(user_text):
+            free_names = await asyncio.to_thread(
+                free_consultant_names, CONFIG.get("booking", {}), pending.details, _get_calendar_client
+            )
+            response = consultant_question_reply(pending.details, free_names, pending.summary)
+            HISTORY.add(phone, "assistant", response)
+            await WA.send_text(phone, response)
+            return
         if preserves_pending_booking(user_text):
             await WA.send_text(phone, BOOKING_NOT_CONFIRMED)
+        elif is_booking_side_question(user_text):
+            # A question about the booking: answer it below, then show the same summary again.
+            keep_summary_for_question = True
         else:
             PENDING_BOOKINGS.invalidate(key)
             await WA.send_text(
@@ -1921,6 +1924,38 @@ async def _process_message(phone: str, user_text: str, *, message_id: str | None
                 "If the details change, I'll show you a new summary to confirm.",
             )
     pending_cancellations = _get_pending_cancellation(phone) or []
+    if (
+        not (booking_prompt or booking_question)
+        and len(pending_cancellations) > 1
+        and pending_cancellations[0].get("cancel_batch")
+    ):
+        if cancel_batch.is_cancel_yes(user_text):
+            await _handle_cancel_batch_confirmed(phone)
+            return
+        if cancel_batch.is_cancel_no(user_text):
+            _delete_pending_cancellation(phone)
+            response = "Understood. Your appointments remain booked. Nothing has been cancelled."
+            HISTORY.add(phone, "assistant", response)
+            await WA.send_text(phone, response)
+            return
+    if (
+        not (booking_prompt or booking_question)
+        and len(pending_cancellations) > 1
+        and pending_cancellations[0].get("cancel_list")
+        and not pending_cancellations[0].get("cancel_batch")
+    ):
+        picked = cancel_batch.parse_selection(user_text, len(pending_cancellations))
+        if picked and len(picked) > 1:
+            chosen = [
+                {**pending_cancellations[i - 1], "cancel_batch": True} for i in picked
+            ]
+            _save_pending_cancellation(phone, chosen)
+            response = cancel_batch.confirm_message(
+                chosen, CONFIG.get("client", {}).get("timezone", "UTC"),
+            )
+            HISTORY.add(phone, "assistant", response)
+            await WA.send_text(phone, response)
+            return
     if (
         not (booking_prompt or booking_question)
         and len(pending_cancellations) == 1
@@ -2113,12 +2148,42 @@ async def _process_message(phone: str, user_text: str, *, message_id: str | None
                 f"{_slot.get('requested_time', 'not given')}. Use it for the booking draft "
                 "unless they change it."
             )
+    if pending is not None:
+        ai_kwargs["pending_booking_context"] = BOOKING_UPDATE_CONTEXT
+    if rebuild_summary:
+        ai_kwargs["pending_booking_context"] = NO_SUMMARY_CONTEXT
     ai_response = get_ai_response(
         user_text, history, CONFIG, KNOWLEDGE, **ai_kwargs,
     )
 
     # Check for intent
     intent, visible_response = extract_booking_intent(ai_response)
+    if (
+        not intent
+        and not keep_summary_for_question
+        and not (pending and pending.awaiting_confirmation)
+        and mentions_confirm_prompt(ai_response)
+    ):
+        # The AI talked about confirming but no summary is saved: ask it for the booking again.
+        retry_kwargs = dict(ai_kwargs)
+        retry_kwargs["pending_booking_context"] = NO_SUMMARY_CONTEXT
+        ai_response = get_ai_response(
+            user_text, history, CONFIG, KNOWLEDGE, **retry_kwargs,
+        )
+        intent, visible_response = extract_booking_intent(ai_response)
+    if rebuild_summary and not intent:
+        response = (
+            "There is no active booking summary to confirm. "
+            "Please ask me to prepare a new booking summary."
+        )
+        HISTORY.add(phone, "assistant", response)
+        await WA.send_text(phone, response)
+        return
+    if keep_summary_for_question and not intent:
+        response = answer_with_summary(ai_response, pending.summary)
+        HISTORY.add(phone, "assistant", response)
+        await WA.send_text(phone, response)
+        return
 
     if (
         intent
@@ -2169,7 +2234,21 @@ async def _process_message(phone: str, user_text: str, *, message_id: str | None
         return
 
     if intent and intent.get("intent") == "booking_draft":
-        details = dict(intent)
+        recent = (
+            references_in(
+                messages_since_summary(history, sanitized_user_message), scope=key,
+            )
+            if pending else {}
+        )
+        merge = merge_booking_draft(pending, intent, recent=recent, user_text=user_text)
+        for field in merge.not_given:
+            not_given(field)
+        if merge.question:
+            HISTORY.add(phone, "assistant", merge.question)
+            await WA.send_text(phone, merge.question)
+            return
+        details = merge.details
+        fill_follow_up_from_record(details, past_events)
         proposal = existing_proposal(details, pending) if pending else extract_general_observations(history, user_text)
         preserve_observations(details, pending)
         modification = pending.modification if pending else _get_pending_modification(phone)
@@ -2217,7 +2296,7 @@ async def _process_message(phone: str, user_text: str, *, message_id: str | None
             HISTORY.add(phone, "assistant", response)
             await WA.send_text(phone, response)
             return
-        PENDING_BOOKINGS.clear(key)
+        # Keep the saved booking until the new one passes validation (put replaces it).
         locations = CONFIG.get("booking", {}).get("locations", [])
         if not details.get("location") and len(locations) == 1:
             details["location"] = locations[0]["name"]
@@ -2225,16 +2304,19 @@ async def _process_message(phone: str, user_text: str, *, message_id: str | None
         if not details.get("location") and len(locations) == 1:
             details["location"] = locations[0]["name"]
         assignment_key = _consultant_assignment_key(phone, details)
-        if not modification and not details.get("consultant") and assignment_key is not None:
-            details["consultant"] = _pending_consultant_assignments.get(assignment_key)
         try:
             if modification:
                 inherit_modification_consultant(details, modification, _configured_calendar_consultants())
+            else:
+                await asyncio.to_thread(
+                    apply_default_consultant, CONFIG.get("booking", {}), details, _get_calendar_client
+                )
             pending = PENDING_BOOKINGS.put(
                 key, details, modification, proposed_observations=proposal,
                 timezone=CONFIG.get("client", {}).get("timezone", "UTC"),
             )
         except ValueError as exc:
+            rejected(rejected_field(str(exc)))
             response = patient_facing_error(str(exc))
         else:
             response = pending.summary
@@ -2248,18 +2330,6 @@ async def _process_message(phone: str, user_text: str, *, message_id: str | None
             raise
         if assignment_key is not None and PENDING_BOOKINGS.get(key) is not None:
             _pending_consultant_assignments.pop(assignment_key, None)
-        return
-
-    if (
-        intent
-        and intent.get("intent") in {"availability_check", "availability_range_check"}
-        and not returning_patient_context
-        and not _get_pending_modification(phone)
-        and not _booking_details_provided(history, sanitized_user_message)
-    ):
-        # No calendar check until the basic booking details have been given.
-        HISTORY.add(phone, "assistant", _BOOKING_DETAILS_REQUIRED)
-        await WA.send_text(phone, _BOOKING_DETAILS_REQUIRED)
         return
 
     if intent and intent.get("intent") == "availability_check":
@@ -2362,6 +2432,17 @@ async def _process_message(phone: str, user_text: str, *, message_id: str | None
             HISTORY.add(phone, "assistant", visible_response or ai_response)
             await WA.send_text(phone, visible_response or ai_response)
     else:
+        if (
+            not intent
+            and CONFIG.get("modules", {}).get("booking")
+            and not pending_cancellations
+            and not pending_modification
+            and cancel_batch.claims_cancellation(ai_response)
+        ):
+            # The AI talked about cancelling without asking the app to. Never let that
+            # stand: the app looks up the real appointments and asks the patient itself.
+            await _handle_cancellation_request(phone, "I'll look up your appointments.")
+            return
         response = visible_response if intent else ai_response
         if (
             is_booking_confirmation_prompt(response)
@@ -2371,7 +2452,8 @@ async def _process_message(phone: str, user_text: str, *, message_id: str | None
             response = (
                 f"{BOOKING_NOT_CONFIRMED}\n\n{active.summary}"
                 if active and active.awaiting_confirmation
-                else "I couldn't prepare a booking summary yet. Please ask me to review the booking details again."
+                else answer_without_confirm_prompt(response)
+                or "I couldn't prepare a booking summary yet. Please ask me to review the booking details again."
             )
         elif returning_patient_context:
             names = {
@@ -2597,7 +2679,8 @@ async def _handle_booking_intent(
         HISTORY.add(phone, "assistant", error_msg)
         await WA.send_text(phone, error_msg)
         return
-    if not intent.get("child_dob") and not intent.get("patient_age_group"):
+    follow_up = is_follow_up_service(intent.get("service"))
+    if not intent.get("child_dob") and not intent.get("patient_age_group") and not follow_up:
         error_msg = (
             "Please provide the patient's date of birth, or confirm the age range "
             "from the previous appointment."
@@ -2627,6 +2710,8 @@ async def _handle_booking_intent(
             HISTORY.add(phone, "assistant", str(exc))
             await WA.send_text(phone, str(exc))
             return
+    elif follow_up and not intent.get("patient_age_group"):
+        age_group = ""
     else:
         try:
             age_group = validate_patient_age_group(intent.get("patient_age_group"))
@@ -3229,6 +3314,8 @@ async def _handle_cancellation_request(
 
     if rebook_from_scratch:
         events = [{**event, "rebook_from_scratch": True} for event in events]
+    if len(events) > 1:
+        events = [{**event, "cancel_list": True} for event in events]
     _save_pending_cancellation(phone, events)
 
     if len(events) == 1:
@@ -3239,16 +3326,18 @@ async def _handle_cancellation_request(
             f"*{e['summary']}*\n"
             f"Date: {e['date']}\n"
             f"Time: {e['time']}\n"
-            f"Location: {e['location']}\n\n"
-            f"Do you confirm you want to cancel it?"
+            + (f"Location: {e['location']}\n" if e.get("location") else "")
+            + "\nDo you confirm you want to cancel it?"
         )
     else:
         lines = [f"{visible_response}\n\nI found these appointments:\n"]
         for i, e in enumerate(events, 1):
-            lines.append(
-                f"{i}. *{e['summary']}* — {e['date']} at {e['time']} at {e['location']}"
-            )
-        lines.append("\nWhich one would you like to cancel?")
+            where = f" at {e['location']}" if e.get("location") else ""
+            lines.append(f"{i}. *{e['summary']}* — {e['date']} at {e['time']}{where}")
+        lines.append(
+            "\nWhich one would you like to cancel? Reply with a number, several "
+            "numbers such as 1 and 2, or \"all\"."
+        )
         msg = "\n".join(lines)
 
     HISTORY.add(phone, "assistant", msg)
@@ -3268,14 +3357,23 @@ async def _handle_cancellation_confirmed(phone: str, intent: dict, visible_respo
         await WA.send_text(phone, msg)
         return
 
-    event_index = intent.get("event_index", 1)
+    if events[0].get("cancel_batch"):
+        # Several appointments are waiting for one YES: never cancel just one of them.
+        msg = cancel_batch.confirm_message(events, CONFIG.get("client", {}).get("timezone", "UTC"))
+        HISTORY.add(phone, "assistant", msg)
+        await WA.send_text(phone, msg)
+        return
+
     try:
-        event_index = int(event_index)
+        event_index = int(intent.get("event_index", 1 if len(events) == 1 else 0))
     except (TypeError, ValueError):
-        event_index = 1
+        event_index = 0
 
     if event_index < 1 or event_index > len(events):
-        msg = f"Invalid number. Please choose a number from 1 to {len(events)}."
+        msg = (
+            f"Which appointment would you like to cancel? Reply with a number from 1 to "
+            f"{len(events)}, several numbers such as 1 and 2, or \"all\"."
+        )
         HISTORY.add(phone, "assistant", msg)
         await WA.send_text(phone, msg)
         return
@@ -3298,6 +3396,28 @@ async def _handle_cancellation_confirmed(phone: str, intent: dict, visible_respo
         logger.error('Appointment cancellation failed')
         msg = "There was a problem cancelling the appointment. Please contact us directly."
 
+    HISTORY.add(phone, "assistant", msg)
+    await WA.send_text(phone, msg)
+
+
+async def _handle_cancel_batch_confirmed(phone: str) -> None:
+    """The patient said YES to cancelling the saved batch: cancel each, report each."""
+    events = _get_pending_cancellation(phone) or []
+    cancelled, failed = [], []
+    for event in events:
+        try:
+            cal = _calendar_client_for_event(event)
+            if cal is None:
+                raise RuntimeError("The booking module is not available.")
+            cal.delete_event(event["id"])
+            cancelled.append(event)
+        except Exception:
+            logger.error('Appointment cancellation failed')
+            failed.append(event)
+    _delete_pending_cancellation(phone)
+    if cancelled:
+        logger.info('Several appointments cancelled')
+    msg = cancel_batch.results_message(cancelled, failed)
     HISTORY.add(phone, "assistant", msg)
     await WA.send_text(phone, msg)
 

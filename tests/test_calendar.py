@@ -555,3 +555,34 @@ def test_past_lookup_matches_complete_labeled_contact_number():
     found = client.find_past_events_by_phone("6591234567")
 
     assert {event["id"] for event in found} == {"formatted", "phone", "local"}
+
+
+def test_each_thread_gets_its_own_google_service(mocker):
+    import threading
+    from modules.booking import calendar as cal
+
+    mocker.patch.object(cal, "_get_credentials", return_value=object())
+    mocker.patch.object(cal, "AuthorizedHttp", side_effect=lambda creds, http: http)
+    built = mocker.patch.object(cal, "build", side_effect=lambda *a, **k: object())
+    service = cal._PerThreadService()
+
+    main_first, main_second = service._service(), service._service()
+    seen = []
+    thread = threading.Thread(target=lambda: seen.append(service._service()))
+    thread.start()
+    thread.join()
+
+    assert main_first is main_second
+    assert seen[0] is not main_first
+    assert built.call_count == 2
+
+
+def test_google_http_requests_have_a_timeout(mocker):
+    from modules.booking import calendar as cal
+
+    mocker.patch.object(cal, "_get_credentials", return_value=object())
+    captured = {}
+    mocker.patch.object(cal, "AuthorizedHttp", side_effect=lambda creds, http: captured.setdefault("http", http))
+    mocker.patch.object(cal, "build", return_value=object())
+    cal._PerThreadService()._service()
+    assert captured["http"].timeout == cal.GOOGLE_REQUEST_TIMEOUT_SECONDS

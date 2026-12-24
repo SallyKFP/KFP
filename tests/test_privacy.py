@@ -248,7 +248,7 @@ def test_calendar_names_are_redacted_without_relying_on_ner(monkeypatch):
     result = prepare("Zqv Xrpl and Vvv Qqq are asking about the appointment referred by Rrr Ddd.")
     assert "Zqv Xrpl" not in result.messages[0]["content"]
     assert "Vvv Qqq" not in result.messages[0]["content"]
-    assert "Rrr Ddd" not in result.messages[0]["content"]
+    assert "Rrr Ddd" in result.messages[0]["content"]  # the referrer is not private
 
 
 def test_warmup_prepares_real_engines_and_first_message_only_analyzes_its_own_text(mocker, isolated_store):
@@ -529,3 +529,63 @@ def test_plain_referral_not_in_conversation_is_still_dropped():
         "", [{"role": "user", "content": "hello"}], {})
     out = prepared.restore('{"intent": "booking_draft", "referral_name": "Made Up"}')
     assert "referral_name" not in json.loads(out)
+
+
+def test_numbered_checklist_answers_are_tokenised_as_whole_names():
+    checklist = (
+        "1. Initial evaluation or follow-up?\n2. Preferred date and time\n"
+        "3. The patient's full name\n4. The patient's date of birth\n"
+        "5. The parent's full name\n6. Does the patient reside in Singapore?\n"
+        "7. Does the patient have a referring doctor or therapist, or is there no referral?\n"
+        "8. Should we use this number as the booking contact?"
+    )
+    reply = (
+        "1. Initial evaluation\n2. 6 Jan 10am\n3. Alex tan Wei en\n4. 4 dec 2025\n"
+        "5. Mei tan li hua - mum\n6. yes\n7. Jane tan\n8. yes this number"
+    )
+    prepared = privacy.prepare_request("", [
+        {"role": "assistant", "content": checklist},
+        {"role": "assistant", "content": "I've flagged this for our team to review."},
+        {"role": "user", "content": reply},
+    ], scope="whatsapp:6591234567", config={}, knowledge="")
+    safe = prepared.messages[-1]["content"]
+    intent = {"intent": "booking_draft"}
+    for key, value in (("child_name", "Alex tan Wei en"), ("parent_name", "Mei tan li hua")):
+        assert value not in safe
+        intent[key] = token_for(prepared, value)
+    assert "7. Jane tan\n" in safe
+    intent["referral_name"] = "Jane tan"
+    assert " - mum\n6. yes\n" in safe
+
+    restored, _ = extract_booking_intent(prepared.restore(json.dumps(intent)))
+
+    assert restored["child_name"] == "Alex tan Wei en"
+    assert restored["referral_name"] == "Jane tan"
+
+
+@pytest.mark.parametrize("answer", ["No", "No doctor", "none", "nil", "no referral", "self referred", "not sure"])
+def test_numbered_no_referral_answer_is_not_mistaken_for_a_name(answer):
+    history = [{"role": "assistant", "content": (
+        "1. The patient's full name\n2. The parent's full name\n"
+        "3. Is there a referring doctor, or no referral?"
+    )}]
+
+    safe = prepare(f"1. Alex tan\n2. Mei tan\n3. {answer}", history=history).messages[-1]["content"]
+
+    assert safe.endswith(f"3. {answer}")
+    assert "tan" not in safe
+
+
+@pytest.mark.parametrize("message,history", [
+    ("Referring doctor: Jane Tan", []),
+    ("We were referred by Dr Jane Tan", []),
+    ("Jane Tan", [{"role": "assistant", "content": "Who is the referring doctor?"}]),
+])
+def test_referrer_stays_readable_in_later_messages_too(message, history):
+    first = prepare(message, history=history)
+    assert "Jane Tan" in first.messages[-1]["content"]
+
+    later = prepare("Please book with Jane Tan as before", history=first.messages)
+
+    assert all("PII_PERSON" not in m["content"] for m in later.messages if "Tan" in m["content"])
+    assert "Jane Tan" in later.messages[-1]["content"]
