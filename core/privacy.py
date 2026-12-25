@@ -597,9 +597,37 @@ def _checklist_spans(text: str, previous: list[dict]) -> list[tuple[int, int, st
     return spans
 
 
+def _inline_list_spans(text: str, previous: list[dict]) -> list[tuple[int, int, str]]:
+    """Capture names in a one-line or one-per-line reply to a checklist ("4pm, serena, julian yu").
+
+    Only when the reply has exactly one segment per checklist item, in order. NLP misses
+    lowercase names, and the model cannot book a name it was not given a reference for.
+    """
+    if not previous or previous[-1]["role"] not in {"assistant", "staff"}:
+        return []
+    items = list(_LIST_ITEM.finditer(previous[-1]["content"]))
+    if len(items) < 2 or _LIST_ITEM.search(text):
+        return []
+    segments = [m for m in re.finditer(r"[^,;\n]+", text) if m.group().strip()]
+    if len(segments) != len(items):
+        return []
+    spans = []
+    for item, segment in zip(items, segments):
+        if not re.search(r"\b(?:patient|child|parent|guardian)\b.{0,20}\bname\b", item.group("body"), re.I):
+            continue
+        raw = segment.group()
+        lead = len(raw) - len(raw.lstrip())
+        name = raw.strip().rstrip(".!")
+        if (re.fullmatch(_NAME, name) and name.casefold() not in _NOT_NAMES | _NO_REFERRER
+                and name.split()[0].casefold() not in _NOT_NAME_STARTS | _NO_REFERRER | {
+                    "no", "none", "yes", "self", "same", "there", "don't", "don’t"}):
+            spans.append((segment.start() + lead, segment.start() + lead + len(name), "PERSON"))
+    return spans
+
+
 def _answer_spans(text: str, previous: list[dict]) -> list[tuple[int, int, str]]:
     """Capture short answers to a specific name/DOB question without using the LLM."""
-    listed = _checklist_spans(text, previous)
+    listed = _checklist_spans(text, previous) or _inline_list_spans(text, previous)
     if listed:
         return listed
     if not previous or previous[-1]["role"] not in {"assistant", "staff"}:
@@ -756,5 +784,25 @@ def prepare_request(system: str, messages: list[dict], *, scope: str | None,
                 for message in safe_messages
             ]
             return PreparedRequest(safe_system, model_messages, deepcopy(used))
+    except Exception:
+        raise PrivacyError() from None
+
+
+def person_values_in(messages: list, *, scope: str) -> list[str]:
+    """Real names behind the person references in sanitized messages, in order.
+
+    Backend use only, like ``references_in``: the values never go to the model or the logs.
+    """
+    tokens: list[str] = []
+    for message in messages:
+        content = message.get("content") if isinstance(message, dict) else message
+        if isinstance(content, str):
+            tokens.extend(t for t in TOKEN_LIKE.findall(content) if t not in tokens)
+    if not tokens:
+        return []
+    try:
+        with get_mapping_store().session(scope) as values:
+            return [values[t]["value"].strip() for t in tokens
+                    if t in values and values[t]["kind"] == "PERSON"]
     except Exception:
         raise PrivacyError() from None

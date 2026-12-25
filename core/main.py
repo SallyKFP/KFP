@@ -54,6 +54,7 @@ from core.confirmation import (
     is_exact_reply,
     is_short_acknowledgement,
 )
+from core.guardian_recall import asks_for_guardian_name, confirm_question, earlier_guardian_answer
 from core.history import MessageRevoked, get_history
 from core.followups import (
     FOLLOWUP_DELAY_SECONDS,
@@ -2444,6 +2445,22 @@ async def _process_message(phone: str, user_text: str, *, message_id: str | None
             await _handle_cancellation_request(phone, "I'll look up your appointments.")
             return
         response = visible_response if intent else ai_response
+        if not intent and asks_for_guardian_name(response):
+            # Do not make the patient retype a guardian name they already gave.
+            try:
+                earlier_name = earlier_guardian_answer(
+                    history,
+                    scope=key,
+                    consultants=_configured_calendar_consultants(),
+                    patients=[
+                        event["patient_name"] for event in past_events
+                        if isinstance(event.get("patient_name"), str)
+                    ],
+                )
+            except PrivacyError:
+                earlier_name = None
+            if earlier_name:
+                response = confirm_question(earlier_name)
         if (
             is_booking_confirmation_prompt(response)
             or re.search(r"\b(?:reply|send|type)\s+[*'\"`]*confirm\b", response, re.IGNORECASE)
