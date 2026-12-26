@@ -23,12 +23,32 @@ _EXPLICIT_TIME = re.compile(
 )
 
 
+_SHARED_MERIDIEM = re.compile(
+    r"\b(\d{1,2}(?::\d{2})?(?:\s*/\s*\d{1,2}(?::\d{2})?)+)\s*(a\.?m\.?|p\.?m\.?)(?!\w)",
+    re.IGNORECASE,
+)
+_NEGATION_BEFORE = (
+    r"\b(?:not|except|avoid|no|don't want|cannot do|can't do|"
+    r"no need(?: to be| for)?|not need(?: to be)?|need not be|"
+    r"doesn't (?:have|need) to be|does not (?:have|need) to be|not necessarily)\s*$"
+)
+
+
+def _expand_shared_meridiem(text: str) -> str:
+    """'1/2/3pm' means 1pm, 2pm and 3pm."""
+    def expand(match: re.Match) -> str:
+        parts = [part.strip() for part in match.group(1).split("/")]
+        return " or ".join(f"{part}{match.group(2)}" for part in parts)
+    return _SHARED_MERIDIEM.sub(expand, text)
+
+
 def _mentioned_times(text: str) -> set[str]:
     times = set()
+    text = _expand_shared_meridiem(text)
     for match in _EXPLICIT_TIME.finditer(text):
         before = text[max(0, match.start() - 20):match.start()]
         after = text[match.end():]
-        if re.search(r"\b(?:not|except|avoid|no|don't want|cannot do|can't do)\s*$", before, re.IGNORECASE):
+        if re.search(_NEGATION_BEFORE, before, re.IGNORECASE):
             continue
         if re.match(
             r"\s*(?:(?:is|was|are|'s)\s+)?(?:too early|too late|doesn't work|does not work)\b",
@@ -241,6 +261,19 @@ def availability_range_with_time_constraints(intent: dict, user_message: str, hi
     ):
         raise ValueError("Please clarify the requested appointment weekdays.")
     period = _mentioned_time_of_day(user_message)
+    several = sorted(_mentioned_times(user_message))
+    if (
+        len(several) > 1
+        and not re.search(
+            r"\b(?:from|after|before|until|between|onwards?|or later|or earlier|and later)\b",
+            user_message, re.IGNORECASE,
+        )
+    ):
+        # Several specific times ("9am or 1/2/3pm") are alternatives, not an unclear request.
+        result.pop("exact_time", None)
+        result.pop("time_of_day", None)
+        result["alternatives"] = [{"exact_time": value} for value in several]
+        return result
     exact_time = _mentioned_exact_time(user_message)
     if period is None and history and history[-1].get("role") == "assistant":
         last_reply = str(history[-1].get("content", ""))

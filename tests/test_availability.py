@@ -656,3 +656,16 @@ def test_whatsapp_prompt_has_availability_check_and_lookup():
     )
     assert '"intent": "availability_check"' in prompt
     assert "WHATSAPP APPOINTMENT LOOKUPS" in prompt
+
+
+def test_slash_shorthand_and_negated_time_are_understood():
+    from modules.booking.availability import _mentioned_times
+    text = "No need to be 10am, is there other time slots on 28 December ? Like 9am or 1/2/3pm ?"
+    assert _mentioned_times(text) == {"09:00", "13:00", "14:00", "15:00"}
+
+
+def test_several_requested_times_become_alternatives():
+    from modules.booking.availability import availability_range_with_time_constraints as f
+    intent = {"intent": "availability_range_check", "start_date": "2026-12-28", "end_date": "2026-12-28"}
+    out = f(intent, "No need to be 10am, any slots on 28 December? Like 9am or 1/2/3pm ?", [])
+    assert out["alternatives"] == [{"exact_time": t} for t in ("09:00", "13:00", "14:00", "15:00")]
